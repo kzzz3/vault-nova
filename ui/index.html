@@ -1,150 +1,551 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Vault Nova</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <div class="backdrop" aria-hidden="true">
-    <span class="orb orb-a"></span>
-    <span class="orb orb-b"></span>
-    <span class="orb orb-c"></span>
-  </div>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Vault Nova</title>
+    <link rel="stylesheet" href="css/base.css" />
+    <link rel="stylesheet" href="css/app.css" />
+  </head>
+  <body>
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="markGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#8bf6e6" />
+          <stop offset="1" stop-color="#8b7cff" />
+        </linearGradient>
+      </defs>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="7" />
+        <path d="m16.5 16.5 4 4" />
+      </symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14M5 12h14" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="4.5" y="10.5" width="15" height="10" rx="2.6" />
+        <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
+      </symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <path d="M4 7h8M17.5 7H20M4 17h2.5M12 17h8" />
+        <circle cx="14.7" cy="7" r="2.3" />
+        <circle cx="9.3" cy="17" r="2.3" />
+      </symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <rect x="9" y="9" width="12" height="12" rx="2.4" />
+        <path d="M5 15H4.4A1.4 1.4 0 0 1 3 13.6V4.4A1.4 1.4 0 0 1 4.4 3h9.2A1.4 1.4 0 0 1 15 4.4V5" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24">
+        <path d="m4.8 12.6 4.8 4.8L19.4 7.2" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24">
+        <path d="M2.6 12S6.3 5.9 12 5.9 21.4 12 21.4 12 17.7 18.1 12 18.1 2.6 12 2.6 12Z" />
+        <circle cx="12" cy="12" r="3" />
+      </symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24">
+        <path d="M4 4l16 16" />
+        <path d="M10.1 5.9A9.9 9.9 0 0 1 12 5.9c5.7 0 9.4 6.1 9.4 6.1a17 17 0 0 1-3.2 4" />
+        <path d="M6.3 7.9A17.4 17.4 0 0 0 2.6 12s3.7 6.1 9.4 6.1a9.7 9.7 0 0 0 3.2-.6" />
+        <path d="M10.2 10.4a2.6 2.6 0 0 0 3.5 3.5" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M20.4 12a8.4 8.4 0 1 1-2.6-6.1" />
+        <path d="M20.4 4.4v5.2h-5.2" />
+      </symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24">
+        <path d="M4 7h16" />
+        <path d="M9.6 7V5.4A1.4 1.4 0 0 1 11 4h2a1.4 1.4 0 0 1 1.4 1.4V7" />
+        <path d="m6.6 7 .7 12.1a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9L17.4 7" />
+      </symbol>
+      <symbol id="i-x" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" />
+      </symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24">
+        <path d="M12 3.2 19.4 6v5.8c0 4.3-3 7.5-7.4 8.9-4.4-1.4-7.4-4.6-7.4-8.9V6L12 3.2Z" />
+      </symbol>
+      <symbol id="i-key" viewBox="0 0 24 24">
+        <circle cx="8.6" cy="15.4" r="3.9" />
+        <path d="m11.4 12.6 7.4-7.4" />
+        <path d="m16.2 7.8 2.4 2.4" />
+        <path d="m13.4 10.6 1.7 1.7" />
+      </symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 4v11" />
+        <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+        <path d="M4.5 19.5h15" />
+      </symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24">
+        <path d="M12 15V4" />
+        <path d="m7.5 8.5 4.5-4.5 4.5 4.5" />
+        <path d="M4.5 19.5h15" />
+      </symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.2" />
+        <path d="M12 7.4V12l3.2 1.9" />
+      </symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24">
+        <path d="M12 4.6 20.4 19H3.6L12 4.6Z" />
+        <path d="M12 10v4.2" />
+        <path d="M12 16.9h.01" />
+      </symbol>
+      <symbol id="i-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.2" />
+        <path d="M12 11v5" />
+        <path d="M12 7.9h.01" />
+      </symbol>
+    </svg>
 
-  <main class="shell">
-    <header class="hero">
-      <div>
-        <h1>Vault Nova</h1>
-        <p>离线优先 · 本地加密 · 桌面端体验</p>
-      </div>
-      <span id="session-pill" class="session-pill">未解锁</span>
-    </header>
+    <div class="ambient" aria-hidden="true"><i></i><i></i><i></i></div>
 
-    <section id="auth-panel" class="auth-panel hidden">
-      <h2 id="auth-title">解锁保险库</h2>
-      <p id="auth-tip">输入主密码以访问你的密码库。</p>
-      <form id="auth-form" class="form-grid">
-        <label>
-          主密码
-          <input id="master-password" type="password" autocomplete="current-password" required />
-        </label>
-        <label id="confirm-wrap" class="hidden">
-          确认主密码
-          <input id="confirm-password" type="password" autocomplete="new-password" />
-        </label>
-        <button id="auth-submit" class="btn btn-main" type="submit">解锁</button>
-      </form>
-      <p id="auth-status" class="status"></p>
-    </section>
-
-    <section id="app-panel" class="app-panel hidden">
-      <aside class="sidebar card">
-        <label>
-          搜索
-          <input id="search-input" type="text" placeholder="服务名 / 用户名" />
-        </label>
-        <div class="toolbar">
-          <button id="new-btn" class="btn btn-main" type="button">新建条目</button>
-          <button id="refresh-btn" class="btn btn-ghost" type="button">刷新</button>
-          <button id="settings-btn" class="btn btn-ghost" type="button">设置</button>
-          <button id="export-json-btn" class="btn btn-ghost" type="button">导出JSON</button>
-          <button id="import-json-btn" class="btn btn-ghost" type="button">导入JSON</button>
+    <div id="shell" class="shell is-locked">
+      <header class="topbar">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="1" y="1" width="30" height="30" rx="9.5" fill="url(#markGrad)" opacity="0.16" />
+            <rect
+              x="1"
+              y="1"
+              width="30"
+              height="30"
+              rx="9.5"
+              fill="none"
+              stroke="url(#markGrad)"
+              stroke-opacity="0.5"
+            />
+            <path
+              d="M16 6.6l2.4 6.6 6.4 2.4-6.4 2.4L16 24.6l-2.4-6.6L7.2 15.6l6.4-2.4L16 6.6Z"
+              fill="url(#markGrad)"
+            />
+          </svg>
+          <div class="brand-text">
+            <strong>Vault Nova</strong>
+            <span class="brand-sub">本机加密密码库</span>
+          </div>
         </div>
-        <div id="entry-list" class="entry-list"></div>
-      </aside>
 
-      <section class="editor card">
-        <div class="editor-main">
-          <div class="field-row field-row-main">
-            <label>
-              服务名
-              <input id="service-input" type="text" />
-            </label>
-            <label>
-              用户名
-              <input id="username-input" type="text" />
-            </label>
-            <label class="password-wrap">
-              密码
-              <div class="password-field">
-                <input id="password-input" type="password" />
-                <button id="password-visibility-btn" class="password-visibility-btn" type="button" aria-label="显示密码" title="显示密码">👁</button>
-                <button id="password-copy-btn" class="password-copy-btn" type="button" aria-label="复制密码" title="复制密码">复制</button>
+        <div class="search-wrap">
+          <div class="search">
+            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+            <input
+              id="search-input"
+              type="text"
+              placeholder="搜索服务名、用户名或备注"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="搜索条目"
+            />
+            <button id="search-clear" class="icon-btn search-clear" type="button" aria-label="清除搜索" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+            </button>
+            <kbd>Ctrl K</kbd>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="session-chip" class="chip chip-session" title="会话剩余时间">
+            <span class="dot"></span>
+            <span id="session-time">--:--</span>
+          </div>
+          <button id="new-btn" class="btn btn-primary" type="button" title="新建条目 (Ctrl+N)">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+            <span>新建</span>
+          </button>
+          <button id="settings-btn" class="icon-btn" type="button" aria-label="设置" title="设置 (Ctrl+,)">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings" /></svg>
+          </button>
+          <button id="lock-btn" class="icon-btn" type="button" aria-label="锁定保险库" title="锁定 (Ctrl+L)">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <section id="view-lock" class="view view-lock">
+          <form id="auth-form" class="auth-card is-pending" novalidate>
+            <div class="auth-lockup">
+              <span class="auth-mark">
+                <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+                  <rect x="1" y="1" width="30" height="30" rx="9.5" fill="url(#markGrad)" opacity="0.16" />
+                  <rect
+                    x="1"
+                    y="1"
+                    width="30"
+                    height="30"
+                    rx="9.5"
+                    fill="none"
+                    stroke="url(#markGrad)"
+                    stroke-opacity="0.5"
+                  />
+                  <path
+                    d="M16 6.6l2.4 6.6 6.4 2.4-6.4 2.4L16 24.6l-2.4-6.6L7.2 15.6l6.4-2.4L16 6.6Z"
+                    fill="url(#markGrad)"
+                  />
+                </svg>
+              </span>
+              <span class="auth-name">Vault Nova</span>
+            </div>
+
+            <div class="auth-head">
+              <h1 id="auth-title">解锁保险库</h1>
+              <p id="auth-desc">输入主密码以继续。</p>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="master-password">主密码</label>
+              <div class="input-group">
+                <input
+                  id="master-password"
+                  type="password"
+                  autocomplete="current-password"
+                  spellcheck="false"
+                  required
+                />
+                <button
+                  class="icon-btn input-action"
+                  type="button"
+                  data-reveal="master-password"
+                  aria-label="显示密码"
+                  title="显示密码"
+                ></button>
               </div>
-            </label>
-          </div>
+            </div>
 
-          <label class="notes-wrap">
-            备注
-            <textarea id="notes-input" placeholder="备注: 恢复邮箱、MFA 信息、提示等"></textarea>
-          </label>
+            <div class="field" id="confirm-field" hidden>
+              <label class="field-label" for="confirm-password">确认主密码</label>
+              <div class="input-group">
+                <input
+                  id="confirm-password"
+                  type="password"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                />
+                <button
+                  class="icon-btn input-action"
+                  type="button"
+                  data-reveal="confirm-password"
+                  aria-label="显示密码"
+                  title="显示密码"
+                ></button>
+              </div>
+            </div>
 
-          <div class="field-row compact">
-            <label>
-              生成长度
-              <input id="length-input" type="number" min="8" max="128" value="16" />
-            </label>
-            <label>
-              类型
-              <select id="type-select">
-                <option value="letters_numbers_symbols" selected>字母 + 数字 + 符号</option>
-                <option value="letters_numbers">字母 + 数字</option>
-                <option value="letters_only">仅字母</option>
-              </select>
-            </label>
-          </div>
+            <div id="master-strength" class="strength" data-level="0" hidden>
+              <div class="strength-bars"><i></i><i></i><i></i><i></i></div>
+              <span class="strength-label">尚未输入</span>
+            </div>
 
-          <div class="toolbar">
-            <button id="save-btn" class="btn btn-main" type="button">保存条目</button>
-            <button id="revert-btn" class="btn btn-ghost" type="button">撤销修改</button>
-            <button id="delete-btn" class="btn btn-danger" type="button">删除当前</button>
-            <button id="generate-btn" class="btn btn-alt" type="button">生成密码</button>
-          </div>
-        </div>
+            <p id="auth-message" class="form-error" role="alert" hidden></p>
 
-        <p id="entry-meta" class="meta">未选择条目</p>
-        <p id="app-status" class="status"></p>
-      </section>
-    </section>
-  </main>
+            <button id="auth-submit" class="btn btn-primary btn-block" type="submit">解锁</button>
 
-  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <div class="modal-card">
-      <h3 id="settings-title">设置</h3>
-      <label>
-        自动锁定时间 (分钟)
-        <input id="auto-lock-input" type="number" min="1" max="120" value="5" />
-      </label>
-      <label>
-        隐藏后免登录时间 (分钟)
-        <input id="hide-grace-input" type="number" min="0" max="120" value="1" />
-      </label>
-      <label>
-        全局唤起快捷键
-        <div class="shortcut-row">
-          <input id="global-shortcut-input" type="text" value="Ctrl+Shift+Q" readonly />
-          <button id="capture-shortcut-btn" class="btn btn-ghost" type="button">按键录制</button>
-        </div>
-      </label>
-      <label class="toggle-item">
-        <input id="always-on-top-toggle" type="checkbox" />
-        始终置顶窗口
-      </label>
-      <label class="toggle-item">
-        <input id="launch-at-startup-toggle" type="checkbox" />
-        开机启动 Vault Nova
-      </label>
-      <p class="meta">说明: 隐藏窗口后可在免登录时间内直接恢复，但该时间不能超过会话超时。</p>
-      <div class="toolbar">
-        <button id="save-settings-btn" class="btn btn-main" type="button">保存设置</button>
-        <button id="cancel-settings-btn" class="btn btn-ghost" type="button">关闭</button>
-      </div>
-      <p id="settings-status" class="status"></p>
+            <p id="auth-note" class="auth-note">
+              Argon2id 派生 · AES-256-GCM 加密 · 数据仅保存在本机
+            </p>
+          </form>
+        </section>
+
+        <section id="view-vault" class="view view-vault" hidden>
+          <aside class="pane pane-list" aria-label="条目列表">
+            <div class="pane-head">
+              <h2 class="pane-title">全部条目</h2>
+              <span id="entry-count" class="count">0</span>
+            </div>
+            <ul id="entry-list" class="entry-list" aria-label="条目"></ul>
+            <div id="list-empty" class="list-empty" hidden></div>
+          </aside>
+
+          <section class="pane pane-detail" aria-label="条目详情">
+            <div id="detail-empty" class="detail-empty">
+              <span class="figure">
+                <svg class="icon" aria-hidden="true"><use href="#i-key" /></svg>
+              </span>
+              <h3>还没有打开任何条目</h3>
+              <p>从左侧列表选择一个条目，或者新建一条记录来保存账号信息。</p>
+              <span class="hint"><kbd>Ctrl</kbd><kbd>N</kbd> 快速新建</span>
+            </div>
+
+            <form id="entry-form" class="entry-form" hidden novalidate>
+              <header class="detail-head">
+                <span id="detail-avatar" class="avatar avatar-lg"></span>
+                <div class="detail-titles">
+                  <h2 id="detail-title" class="detail-title">新建条目</h2>
+                  <p id="detail-sub" class="detail-sub">填写后保存到本机保险库</p>
+                </div>
+                <span id="dirty-badge" class="badge badge-warn" hidden>未保存</span>
+              </header>
+
+              <div class="fields">
+                <div class="field">
+                  <label class="field-label" for="service-input">服务名</label>
+                  <input id="service-input" type="text" autocomplete="off" placeholder="GitHub" />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="username-input">用户名</label>
+                  <div class="input-group">
+                    <input
+                      id="username-input"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="you@example.com"
+                    />
+                    <button
+                      id="copy-username-btn"
+                      class="icon-btn input-action"
+                      type="button"
+                      aria-label="复制用户名"
+                      title="复制用户名"
+                    >
+                      <svg class="icon" aria-hidden="true"><use href="#i-copy" /></svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field field-wide">
+                  <div class="field-head">
+                    <label class="field-label" for="password-input">密码</label>
+                    <span id="entry-strength" class="strength-inline" data-level="0">
+                      <i class="dot"></i>
+                      <span id="entry-strength-text" class="strength-text">尚未填写</span>
+                    </span>
+                  </div>
+                  <div class="input-group">
+                    <input
+                      id="password-input"
+                      class="mono"
+                      type="password"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <button
+                      id="reveal-password-btn"
+                      class="icon-btn input-action"
+                      type="button"
+                      aria-label="显示密码"
+                      title="显示密码"
+                    >
+                      <svg class="icon" aria-hidden="true"><use href="#i-eye" /></svg>
+                    </button>
+                    <button
+                      id="copy-password-btn"
+                      class="icon-btn input-action"
+                      type="button"
+                      aria-label="复制密码"
+                      title="复制密码"
+                    >
+                      <svg class="icon" aria-hidden="true"><use href="#i-copy" /></svg>
+                    </button>
+                    <button id="generate-btn" class="btn btn-ghost btn-sm" type="button">生成</button>
+                  </div>
+
+                  <div id="generator" class="generator" hidden>
+                    <div class="generator-head">
+                      <span>密码生成器</span>
+                    </div>
+
+                    <div class="generator-preview">
+                      <span id="generator-preview" class="generator-value">—</span>
+                      <span id="generator-strength" class="strength-inline" data-level="0">
+                        <i class="dot"></i>
+                        <span class="strength-text">—</span>
+                      </span>
+                    </div>
+
+                    <div class="generator-row">
+                      <span class="field-label">长度</span>
+                      <input id="length-input" type="range" min="8" max="64" step="1" value="20" />
+                      <span id="length-value" class="length-value">20</span>
+                    </div>
+
+                    <div class="generator-row">
+                      <span class="field-label">字符集</span>
+                      <div class="segmented" id="type-select" role="group" aria-label="字符集">
+                        <button type="button" data-scope="all" aria-pressed="true">字母 数字 符号</button>
+                        <button type="button" data-scope="alnum" aria-pressed="false">字母 数字</button>
+                        <button type="button" data-scope="alpha" aria-pressed="false">仅字母</button>
+                      </div>
+                    </div>
+
+                    <div class="generator-actions">
+                      <button id="regenerate-btn" class="btn btn-ghost btn-sm" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                        重新生成
+                      </button>
+                      <button id="apply-generated-btn" class="btn btn-primary btn-sm" type="button">
+                        使用此密码
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field field-wide">
+                  <label class="field-label" for="notes-input">备注</label>
+                  <textarea
+                    id="notes-input"
+                    rows="4"
+                    placeholder="恢复码、关联邮箱、安全提示…"
+                  ></textarea>
+                </div>
+              </div>
+
+              <footer class="detail-foot">
+                <div class="detail-actions">
+                  <button id="delete-btn" class="btn btn-danger-ghost" type="button" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-trash" /></svg>
+                    删除
+                  </button>
+                  <button id="revert-btn" class="btn btn-ghost" type="button" disabled>撤销</button>
+                  <button id="save-btn" class="btn btn-primary" type="submit">保存</button>
+                </div>
+              </footer>
+            </form>
+          </section>
+        </section>
+      </main>
     </div>
-  </div>
 
-  <script src="app.js"></script>
-</body>
+    <dialog id="settings-dialog" class="dialog" tabindex="-1" aria-labelledby="settings-title">
+      <div class="dialog-card">
+        <header class="dialog-head">
+          <h2 id="settings-title">设置</h2>
+          <button class="icon-btn" type="button" data-close-dialog aria-label="关闭设置">
+            <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+          </button>
+        </header>
+
+        <div class="dialog-scroll">
+          <section class="setting-group">
+            <h3 class="setting-title">会话</h3>
+
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">自动锁定</span>
+                <span class="setting-desc">闲置达到该时长后结束当前会话</span>
+              </div>
+              <div class="setting-control">
+                <input id="auto-lock-input" type="number" min="1" max="120" step="1" value="5" />
+                <span class="unit">分钟</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">隐藏后免登录</span>
+                <span class="setting-desc">隐藏到托盘后仍保持解锁的时长，不可超过自动锁定</span>
+              </div>
+              <div class="setting-control">
+                <input id="hide-grace-input" type="number" min="0" max="120" step="1" value="1" />
+                <span class="unit">分钟</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="setting-group">
+            <h3 class="setting-title">窗口</h3>
+
+            <label class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">始终置顶</span>
+                <span class="setting-desc">窗口保持在其他程序之上</span>
+              </div>
+              <span class="switch">
+                <input id="always-on-top-toggle" type="checkbox" />
+                <span class="track"></span>
+              </span>
+            </label>
+
+            <label class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">开机自动启动</span>
+                <span class="setting-desc">登录系统后在后台启动并驻留托盘</span>
+              </div>
+              <span class="switch">
+                <input id="launch-at-startup-toggle" type="checkbox" />
+                <span class="track"></span>
+              </span>
+            </label>
+          </section>
+
+          <section class="setting-group">
+            <h3 class="setting-title">快捷键</h3>
+
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">全局唤起</span>
+                <span class="setting-desc">在任意程序中显示或隐藏窗口</span>
+              </div>
+              <div class="setting-control">
+                <span id="shortcut-display" class="keys"></span>
+                <button id="capture-shortcut-btn" class="btn btn-ghost btn-sm" type="button">
+                  录制
+                </button>
+              </div>
+            </div>
+            <input id="global-shortcut-input" type="hidden" value="Ctrl+Shift+Q" />
+          </section>
+
+          <section class="setting-group">
+            <h3 class="setting-title">数据</h3>
+
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">保险库文件</span>
+                <span id="vault-path" class="setting-desc mono">—</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-text">
+                <span class="setting-name">明文备份</span>
+                <span class="setting-desc">导出为未加密 JSON；导入会覆盖全部条目</span>
+              </div>
+              <div class="setting-control">
+                <button id="export-json-btn" class="btn btn-ghost btn-sm" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg>
+                  导出
+                </button>
+                <button id="import-json-btn" class="btn btn-ghost btn-sm" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-upload" /></svg>
+                  导入
+                </button>
+              </div>
+            </div>
+
+            <p id="data-status" class="setting-status" hidden></p>
+          </section>
+        </div>
+
+        <footer class="dialog-foot">
+          <p id="settings-status" class="form-error" hidden></p>
+          <div class="dialog-actions">
+            <button class="btn btn-ghost" type="button" data-close-dialog>取消</button>
+            <button id="save-settings-btn" class="btn btn-primary" type="button">保存设置</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title">
+      <div class="dialog-card dialog-card--sm">
+        <header class="dialog-head">
+          <h2 id="confirm-title">确认</h2>
+        </header>
+        <div class="dialog-scroll">
+          <p id="confirm-message" class="confirm-text"></p>
+        </div>
+        <footer class="dialog-foot">
+          <div class="dialog-actions">
+            <button id="confirm-cancel" class="btn btn-ghost" type="button">取消</button>
+            <button id="confirm-ok" class="btn btn-primary" type="button">确定</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+    <script type="module" src="js/app.js"></script>
+  </body>
 </html>
