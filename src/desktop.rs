@@ -155,6 +155,8 @@ pub struct UpsertEntryPayload {
     username: String,
     password: String,
     notes: Option<String>,
+    original_service: Option<String>,
+    original_username: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,16 +262,26 @@ pub fn list_entries(state: tauri::State<'_, AppCore>) -> Result<EntriesPayload, 
 }
 
 #[tauri::command]
+pub fn lock_vault(state: tauri::State<'_, AppCore>) -> Result<(), String> {
+    state.lock().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn upsert_entry(
     state: tauri::State<'_, AppCore>,
     payload: UpsertEntryPayload,
 ) -> Result<(), String> {
+    let original = match (payload.original_service, payload.original_username) {
+        (Some(service), Some(username)) => Some((service, username)),
+        _ => None,
+    };
     state
         .upsert_entry(
             payload.service,
             payload.username,
             payload.password,
             payload.notes,
+            original,
         )
         .map_err(|error| error.to_string())
 }
@@ -526,8 +538,6 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
                 );
             }
             apply_preferences_to_main_window(&handle, &prefs).map_err(|error| anyhow!(error))?;
-            let window = main_window(&handle).map_err(|error| anyhow!(error))?;
-            window.center().map_err(|error| anyhow!(error))?;
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -556,6 +566,7 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
             get_app_status,
             setup_vault,
             unlock_vault,
+            lock_vault,
             list_entries,
             upsert_entry,
             delete_entry,

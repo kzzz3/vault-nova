@@ -50,6 +50,7 @@ pub struct AppStatus {
     pub initialized: bool,
     pub unlocked: bool,
     pub expires_in_seconds: Option<u64>,
+    pub vault_path: String,
 }
 
 impl AppCore {
@@ -116,6 +117,7 @@ impl AppCore {
             initialized,
             unlocked,
             expires_in_seconds,
+            vault_path: self.vault_path.display().to_string(),
         })
     }
 
@@ -184,6 +186,7 @@ impl AppCore {
         username: String,
         password_text: String,
         notes: Option<String>,
+        original: Option<(String, String)>,
     ) -> Result<()> {
         let service = service.trim().to_string();
         let username = username.trim().to_string();
@@ -195,6 +198,18 @@ impl AppCore {
         self.with_master_password(|master_password| {
             let mut unlocked = vault::open(&self.vault_path, master_password)?;
             let updated_at = current_timestamp()?;
+
+            // The entry identity is (service, username). Renaming either field moves
+            // the entry, so drop the record it replaced instead of appending a copy.
+            if let Some((original_service, original_username)) = original {
+                let original_service = original_service.trim().to_string();
+                let original_username = original_username.trim().to_string();
+                if !(original_service == service && original_username == username) {
+                    unlocked.data.entries.retain(|entry| {
+                        !(entry.service == original_service && entry.username == original_username)
+                    });
+                }
+            }
 
             if let Some(existing) = unlocked
                 .data
@@ -313,8 +328,9 @@ impl AppCore {
         let raw = fs::read(&resolved_path).with_context(|| {
             format!("failed to read import file at {}", resolved_path.display())
         })?;
+        let raw = strip_utf8_bom(&raw);
 
-        let imported = serde_json::from_slice::<PlainVaultImport>(&raw)
+        let imported = serde_json::from_slice::<PlainVaultImport>(raw)
             .context("plain vault JSON format is invalid")?;
 
         let entries = match imported {
@@ -423,6 +439,10 @@ fn current_timestamp() -> Result<u64> {
         .as_secs())
 }
 
+fn strip_utf8_bom(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw)
+}
+
 fn normalize_import_entries(entries: Vec<Entry>) -> Result<Vec<Entry>> {
     let now = current_timestamp()?;
     let mut deduped = BTreeMap::<(String, String), Entry>::new();
@@ -507,6 +527,7 @@ mod tests {
             "alice".to_string(),
             "secret".to_string(),
             Some("with otp".to_string()),
+            None,
         )
         .expect("upsert should work");
 
@@ -549,6 +570,7 @@ mod tests {
             "alice".to_string(),
             "secret-1".to_string(),
             Some("otp".to_string()),
+            None,
         )
         .expect("upsert should work");
 
