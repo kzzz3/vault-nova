@@ -1,49 +1,72 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as AutoStartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::app_core::{AppCore, AppStatus};
-use crate::desktop_prefs::{self, DesktopPreferences};
-use crate::vault::Entry;
+use crate::desktop_prefs::{self, DesktopPreferences, MAX_TIMEOUT_MINUTES, MIN_AUTO_LOCK_MINUTES};
+use crate::vault::{Entry, current_timestamp};
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const TRAY_ID: &str = "vault_nova_tray";
+const EVENT_VAULT_LOCKED: &str = "vault-locked";
+const AUTOSTART_HIDDEN_ARG: &str = "--hidden";
 
 const MENU_TOGGLE: &str = "tray_toggle";
 const MENU_LOCK: &str = "tray_lock";
 const MENU_QUIT: &str = "tray_quit";
 
+#[derive(Default)]
+struct ShortcutRegistration {
+    registered: Option<String>,
+    error: Option<String>,
+}
+
+struct HideGraceDeadline {
+    mono: Instant,
+    wall: u64,
+}
+
+impl HideGraceDeadline {
+    fn from_seconds(seconds: u64) -> Result<Self> {
+        Ok(Self {
+            mono: Instant::now() + Duration::from_secs(seconds),
+            wall: current_timestamp()?.saturating_add(seconds),
+        })
+    }
+
+    fn is_expired(&self, now_mono: Instant, now_wall: u64) -> bool {
+        now_mono >= self.mono || now_wall >= self.wall
+    }
+}
+
 pub struct DesktopShellState {
     prefs_path: PathBuf,
     prefs: Mutex<DesktopPreferences>,
-    registered_shortcut: Mutex<Option<String>>,
-    shortcut_error: Mutex<Option<String>>,
-    hide_grace_deadline: Mutex<Option<u64>>,
+    shortcut: Mutex<ShortcutRegistration>,
+    hide_grace_deadline: Mutex<Option<HideGraceDeadline>>,
+    clipboard_dirty: AtomicBool,
 }
 
 impl DesktopShellState {
     pub fn new(vault_path: &Path) -> Self {
         let prefs_path = preferences_path(vault_path);
-        let prefs = if prefs_path.exists() {
-            desktop_prefs::load(&prefs_path).unwrap_or_default()
-        } else {
-            DesktopPreferences::default()
-        };
+        let prefs = desktop_prefs::load(&prefs_path).unwrap_or_default();
 
         Self {
             prefs_path,
             prefs: Mutex::new(prefs),
-            registered_shortcut: Mutex::new(None),
-            shortcut_error: Mutex::new(None),
+            shortcut: Mutex::new(ShortcutRegistration::default()),
             hide_grace_deadline: Mutex::new(None),
+            clipboard_dirty: AtomicBool::new(false),
         }
     }
 
@@ -55,6 +78,17 @@ impl DesktopShellState {
         Ok(guard.clone())
     }
 
+    pub fn replace(&self, next: DesktopPreferences) -> Result<DesktopPreferences> {
+        let next = next.sanitized();
+        let mut guard = self
+            .prefs
+            .lock()
+            .map_err(|_| anyhow!("desktop preferences lock poisoned"))?;
+        desktop_prefs::save(&self.prefs_path, &next)?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
     pub fn update(
         &self,
         updater: impl FnOnce(&mut DesktopPreferences),
@@ -63,61 +97,51 @@ impl DesktopShellState {
             .prefs
             .lock()
             .map_err(|_| anyhow!("desktop preferences lock poisoned"))?;
-
-        updater(&mut guard);
-        desktop_prefs::save(&self.prefs_path, &guard)?;
-        Ok(guard.clone())
+        let mut next = guard.clone();
+        updater(&mut next);
+        let next = next.sanitized();
+        desktop_prefs::save(&self.prefs_path, &next)?;
+        *guard = next.clone();
+        Ok(next)
     }
 
-    pub fn set_shortcut_state(
-        &self,
-        registered_shortcut: Option<String>,
-        shortcut_error: Option<String>,
-    ) -> Result<()> {
-        {
-            let mut registered_guard = self
-                .registered_shortcut
-                .lock()
-                .map_err(|_| anyhow!("registered shortcut lock poisoned"))?;
-            *registered_guard = registered_shortcut;
-        }
-        {
-            let mut error_guard = self
-                .shortcut_error
-                .lock()
-                .map_err(|_| anyhow!("shortcut error lock poisoned"))?;
-            *error_guard = shortcut_error;
-        }
+    fn registered_shortcut(&self) -> Result<Option<String>> {
+        let guard = self
+            .shortcut
+            .lock()
+            .map_err(|_| anyhow!("shortcut state lock poisoned"))?;
+        Ok(guard.registered.clone())
+    }
+
+    fn set_shortcut_state(&self, registered: Option<String>, error: Option<String>) -> Result<()> {
+        let mut guard = self
+            .shortcut
+            .lock()
+            .map_err(|_| anyhow!("shortcut state lock poisoned"))?;
+        guard.registered = registered;
+        guard.error = error;
         Ok(())
     }
 
-    pub fn shortcut_feedback(&self) -> Result<(bool, Option<String>)> {
-        let is_registered = self
-            .registered_shortcut
+    fn shortcut_feedback(&self) -> Result<(bool, Option<String>)> {
+        let guard = self
+            .shortcut
             .lock()
-            .map_err(|_| anyhow!("registered shortcut lock poisoned"))?
-            .is_some();
-
-        let error = self
-            .shortcut_error
-            .lock()
-            .map_err(|_| anyhow!("shortcut error lock poisoned"))?
-            .clone();
-
-        Ok((is_registered, error))
+            .map_err(|_| anyhow!("shortcut state lock poisoned"))?;
+        Ok((guard.registered.is_some(), guard.error.clone()))
     }
 
-    pub fn schedule_hide_grace_lock(&self, seconds: u64) -> Result<()> {
-        let now = current_timestamp()?;
+    fn schedule_hide_grace_lock(&self, seconds: u64) -> Result<()> {
+        let deadline = HideGraceDeadline::from_seconds(seconds)?;
         let mut guard = self
             .hide_grace_deadline
             .lock()
             .map_err(|_| anyhow!("hide grace lock poisoned"))?;
-        *guard = Some(now + seconds);
+        *guard = Some(deadline);
         Ok(())
     }
 
-    pub fn clear_hide_grace_lock(&self) -> Result<()> {
+    fn clear_hide_grace_lock(&self) -> Result<()> {
         let mut guard = self
             .hide_grace_deadline
             .lock()
@@ -126,31 +150,42 @@ impl DesktopShellState {
         Ok(())
     }
 
-    pub fn should_lock_after_hide_grace(&self) -> Result<bool> {
-        let now = current_timestamp()?;
+    fn should_lock_after_hide_grace(&self) -> Result<bool> {
+        let now_mono = Instant::now();
+        let now_wall = current_timestamp()?;
         let mut guard = self
             .hide_grace_deadline
             .lock()
             .map_err(|_| anyhow!("hide grace lock poisoned"))?;
 
-        match *guard {
-            Some(deadline) if now >= deadline => {
-                *guard = None;
-                Ok(true)
-            }
-            Some(_) => Ok(false),
-            None => Ok(false),
+        if guard
+            .as_ref()
+            .is_some_and(|deadline| deadline.is_expired(now_mono, now_wall))
+        {
+            *guard = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn mark_clipboard_dirty(&self) {
+        self.clipboard_dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_clipboard_if_dirty(&self) {
+        if self.clipboard_dirty.swap(false, Ordering::SeqCst) {
+            clear_system_clipboard();
         }
     }
 }
 
 #[derive(Debug, Serialize)]
-pub struct EntriesPayload {
+struct EntriesPayload {
     entries: Vec<Entry>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct UpsertEntryPayload {
+struct UpsertEntryPayload {
     service: String,
     username: String,
     password: String,
@@ -160,39 +195,39 @@ pub struct UpsertEntryPayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DeleteEntryPayload {
+struct DeleteEntryPayload {
     service: String,
     username: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct DeleteResult {
+struct DeleteResult {
     removed: usize,
 }
 
 #[derive(Debug, Serialize)]
-pub struct PasswordPayload {
+struct PasswordPayload {
     password: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct VaultTransferPayload {
+struct VaultTransferPayload {
     file_path: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PickVaultPathPayload {
+struct PickVaultPathPayload {
     hint_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct VaultTransferResult {
+struct VaultTransferResult {
     file_path: String,
     entries: usize,
 }
 
 #[derive(Debug, Serialize)]
-pub struct DesktopPreferencesPayload {
+struct DesktopPreferencesPayload {
     always_on_top: bool,
     auto_lock_minutes: u64,
     hide_grace_minutes: u64,
@@ -221,7 +256,7 @@ impl DesktopPreferencesPayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct SetDesktopPreferencesPayload {
+struct SetDesktopPreferencesPayload {
     always_on_top: Option<bool>,
     auto_lock_minutes: Option<u64>,
     hide_grace_minutes: Option<u64>,
@@ -230,12 +265,22 @@ pub struct SetDesktopPreferencesPayload {
 }
 
 #[tauri::command]
-pub fn get_app_status(state: tauri::State<'_, AppCore>) -> Result<AppStatus, String> {
+fn get_app_status(
+    app: AppHandle,
+    state: tauri::State<'_, AppCore>,
+    shell: tauri::State<'_, DesktopShellState>,
+) -> Result<AppStatus, String> {
+    if shell
+        .should_lock_after_hide_grace()
+        .map_err(|error| error.to_string())?
+    {
+        lock_and_notify(&app, Some("grace")).map_err(|error| error.to_string())?;
+    }
     state.status().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn setup_vault(
+fn setup_vault(
     state: tauri::State<'_, AppCore>,
     master_password: String,
     confirm_password: String,
@@ -246,28 +291,41 @@ pub fn setup_vault(
 }
 
 #[tauri::command]
-pub fn unlock_vault(
-    state: tauri::State<'_, AppCore>,
-    master_password: String,
-) -> Result<(), String> {
+fn unlock_vault(state: tauri::State<'_, AppCore>, master_password: String) -> Result<(), String> {
     state
         .unlock(master_password)
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn list_entries(state: tauri::State<'_, AppCore>) -> Result<EntriesPayload, String> {
+fn list_entries(state: tauri::State<'_, AppCore>) -> Result<EntriesPayload, String> {
     let entries = state.list_entries().map_err(|error| error.to_string())?;
     Ok(EntriesPayload { entries })
 }
 
 #[tauri::command]
-pub fn lock_vault(state: tauri::State<'_, AppCore>) -> Result<(), String> {
-    state.lock().map_err(|error| error.to_string())
+fn lock_vault(
+    state: tauri::State<'_, AppCore>,
+    shell: tauri::State<'_, DesktopShellState>,
+) -> Result<(), String> {
+    state.lock().map_err(|error| error.to_string())?;
+    let _ = shell.clear_hide_grace_lock();
+    shell.clear_clipboard_if_dirty();
+    Ok(())
 }
 
 #[tauri::command]
-pub fn upsert_entry(
+fn mark_clipboard_sensitive(shell: tauri::State<'_, DesktopShellState>) {
+    shell.mark_clipboard_dirty();
+}
+
+#[tauri::command]
+fn clear_sensitive_clipboard(shell: tauri::State<'_, DesktopShellState>) {
+    shell.clear_clipboard_if_dirty();
+}
+
+#[tauri::command]
+fn upsert_entry(
     state: tauri::State<'_, AppCore>,
     payload: UpsertEntryPayload,
 ) -> Result<(), String> {
@@ -287,7 +345,7 @@ pub fn upsert_entry(
 }
 
 #[tauri::command]
-pub fn delete_entry(
+fn delete_entry(
     state: tauri::State<'_, AppCore>,
     payload: DeleteEntryPayload,
 ) -> Result<DeleteResult, String> {
@@ -298,7 +356,7 @@ pub fn delete_entry(
 }
 
 #[tauri::command]
-pub fn generate_password(
+fn generate_password(
     state: tauri::State<'_, AppCore>,
     length: usize,
     include_numbers: bool,
@@ -311,7 +369,7 @@ pub fn generate_password(
 }
 
 #[tauri::command]
-pub fn export_plain_vault(
+fn export_plain_vault(
     state: tauri::State<'_, AppCore>,
     payload: VaultTransferPayload,
 ) -> Result<VaultTransferResult, String> {
@@ -331,7 +389,7 @@ pub fn export_plain_vault(
 }
 
 #[tauri::command]
-pub fn import_plain_vault(
+fn import_plain_vault(
     state: tauri::State<'_, AppCore>,
     payload: VaultTransferPayload,
 ) -> Result<VaultTransferResult, String> {
@@ -351,40 +409,42 @@ pub fn import_plain_vault(
 }
 
 #[tauri::command]
-pub fn pick_export_plain_vault_path(payload: PickVaultPathPayload) -> Option<String> {
-    let dialog = rfd::FileDialog::new()
+async fn pick_export_plain_vault_path(payload: PickVaultPathPayload) -> Option<String> {
+    let dialog = rfd::AsyncFileDialog::new()
         .add_filter("JSON", &["json"])
         .set_file_name("vault-plain.json");
-    let dialog = apply_picker_hint(dialog, payload.hint_path.as_deref(), true);
+    let dialog = apply_async_picker_hint(dialog, payload.hint_path.as_deref(), true);
     dialog
         .save_file()
-        .map(|path| path.as_path().display().to_string())
+        .await
+        .map(|handle| handle.path().display().to_string())
 }
 
 #[tauri::command]
-pub fn pick_import_plain_vault_path(payload: PickVaultPathPayload) -> Option<String> {
-    let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
-    let dialog = apply_picker_hint(dialog, payload.hint_path.as_deref(), false);
+async fn pick_import_plain_vault_path(payload: PickVaultPathPayload) -> Option<String> {
+    let dialog = rfd::AsyncFileDialog::new().add_filter("JSON", &["json"]);
+    let dialog = apply_async_picker_hint(dialog, payload.hint_path.as_deref(), false);
     dialog
         .pick_file()
-        .map(|path| path.as_path().display().to_string())
+        .await
+        .map(|handle| handle.path().display().to_string())
 }
 
 #[tauri::command]
-pub fn get_desktop_preferences(
+fn get_desktop_preferences(
     app: AppHandle,
     state: tauri::State<'_, DesktopShellState>,
 ) -> Result<DesktopPreferencesPayload, String> {
     let mut prefs = state.snapshot().map_err(|error| error.to_string())?;
 
-    if let Ok(actual) = query_launch_at_startup_state(&app) {
-        if prefs.launch_at_startup != actual {
-            prefs = state
-                .update(|preferences| {
-                    preferences.launch_at_startup = actual;
-                })
-                .map_err(|error| error.to_string())?;
-        }
+    if let Ok(actual) = query_launch_at_startup_state(&app)
+        && prefs.launch_at_startup != actual
+    {
+        prefs = state
+            .update(|preferences| {
+                preferences.launch_at_startup = actual;
+            })
+            .map_err(|error| error.to_string())?;
     }
 
     let (registered, error) = state
@@ -396,7 +456,7 @@ pub fn get_desktop_preferences(
 }
 
 #[tauri::command]
-pub fn set_desktop_preferences(
+fn set_desktop_preferences(
     app: AppHandle,
     state: tauri::State<'_, DesktopShellState>,
     payload: SetDesktopPreferencesPayload,
@@ -408,84 +468,87 @@ pub fn set_desktop_preferences(
     let next_hide_grace_minutes = payload
         .hide_grace_minutes
         .unwrap_or(current.hide_grace_minutes);
+    let next_shortcut = payload
+        .global_toggle_shortcut
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&current.global_toggle_shortcut)
+        .to_string();
 
-    if !(1..=120).contains(&next_auto_lock_minutes) {
+    if !(MIN_AUTO_LOCK_MINUTES..=MAX_TIMEOUT_MINUTES).contains(&next_auto_lock_minutes) {
         return Err("自动锁定时间需在 1 到 120 分钟".to_string());
     }
-    if next_hide_grace_minutes > 120 {
+    if next_hide_grace_minutes > MAX_TIMEOUT_MINUTES {
         return Err("免登录时间需在 0 到 120 分钟".to_string());
     }
     if next_hide_grace_minutes > next_auto_lock_minutes {
-        return Err("免登录时间不能超过会话超时时间".to_string());
+        return Err("免登录时间不能超过自动锁定时间".to_string());
+    }
+    if next_shortcut.is_empty() {
+        return Err("global shortcut cannot be empty".to_string());
     }
 
-    if let Some(shortcut) = payload.global_toggle_shortcut.as_ref() {
-        update_global_shortcut(&app, &state, shortcut).map_err(|error| error.to_string())?;
-    }
+    let mut next = DesktopPreferences {
+        always_on_top: payload.always_on_top.unwrap_or(current.always_on_top),
+        auto_lock_minutes: next_auto_lock_minutes,
+        hide_grace_minutes: next_hide_grace_minutes,
+        global_toggle_shortcut: next_shortcut,
+        launch_at_startup: payload
+            .launch_at_startup
+            .unwrap_or(current.launch_at_startup),
+    };
 
-    let mut prefs = state
-        .update(|preferences| {
-            if let Some(always_on_top) = payload.always_on_top {
-                preferences.always_on_top = always_on_top;
-            }
-            if let Some(auto_lock_minutes) = payload.auto_lock_minutes {
-                preferences.auto_lock_minutes = auto_lock_minutes;
-            }
-            if let Some(hide_grace_minutes) = payload.hide_grace_minutes {
-                preferences.hide_grace_minutes = hide_grace_minutes;
-            }
-            if let Some(shortcut) = payload.global_toggle_shortcut.as_ref() {
-                preferences.global_toggle_shortcut = shortcut.trim().to_string();
-            }
-            if let Some(launch_at_startup) = payload.launch_at_startup {
-                preferences.launch_at_startup = launch_at_startup;
-            }
-        })
+    let previous_shortcut = state
+        .registered_shortcut()
         .map_err(|error| error.to_string())?;
+    let shortcut_changed = payload.global_toggle_shortcut.is_some();
 
-    if let Some(auto_lock_minutes) = payload.auto_lock_minutes {
-        let app_core = app.state::<AppCore>();
-        app_core
-            .set_session_timeout_minutes(auto_lock_minutes)
+    if shortcut_changed {
+        update_global_shortcut(&app, &state, &next.global_toggle_shortcut)
             .map_err(|error| error.to_string())?;
     }
 
     if let Some(launch_at_startup) = payload.launch_at_startup {
-        let actual = apply_launch_at_startup_preference(&app, launch_at_startup)
-            .map_err(|error| error.to_string())?;
-
-        if prefs.launch_at_startup != actual {
-            prefs = state
-                .update(|preferences| {
-                    preferences.launch_at_startup = actual;
-                })
-                .map_err(|error| error.to_string())?;
-        }
-
-        if actual != launch_at_startup {
-            return Err("开机启动状态未生效，请检查系统权限后重试".to_string());
+        let applied = apply_launch_at_startup_preference(&app, launch_at_startup);
+        match applied {
+            Ok(actual) if actual == launch_at_startup => {
+                next.launch_at_startup = actual;
+            }
+            Ok(_) => {
+                if shortcut_changed && let Some(prev) = previous_shortcut.as_deref() {
+                    let _ = update_global_shortcut(&app, &state, prev);
+                }
+                return Err("开机启动状态未生效，请检查系统权限后重试".to_string());
+            }
+            Err(error) => {
+                if shortcut_changed && let Some(prev) = previous_shortcut.as_deref() {
+                    let _ = update_global_shortcut(&app, &state, prev);
+                }
+                return Err(error.to_string());
+            }
         }
     } else if let Ok(actual) = query_launch_at_startup_state(&app) {
-        if prefs.launch_at_startup != actual {
-            prefs = state
-                .update(|preferences| {
-                    preferences.launch_at_startup = actual;
-                })
-                .map_err(|error| error.to_string())?;
-        }
+        next.launch_at_startup = actual;
     }
 
-    apply_preferences_to_main_window(&app, &prefs).map_err(|error| error.to_string())?;
+    let app_core = app.state::<AppCore>();
+    app_core
+        .set_session_timeout_minutes(next.auto_lock_minutes)
+        .map_err(|error| error.to_string())?;
+    apply_preferences_to_main_window(&app, &next).map_err(|error| error.to_string())?;
+
+    let saved = state.replace(next).map_err(|error| error.to_string())?;
     let (registered, error) = state
         .shortcut_feedback()
         .map_err(|error| error.to_string())?;
     Ok(DesktopPreferencesPayload::from_prefs(
-        &prefs, registered, error,
+        &saved, registered, error,
     ))
 }
 
 pub fn run(vault_path: PathBuf) -> Result<()> {
     let shell_state = DesktopShellState::new(&vault_path);
+    let start_hidden = std::env::args().any(|arg| arg == AUTOSTART_HIDDEN_ARG);
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app, _shortcut, event| {
@@ -500,13 +563,13 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
         .manage(shell_state)
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec![AUTOSTART_HIDDEN_ARG]),
         ))
         .plugin(shortcut_plugin)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             let _ = summon_main_window(app);
         }))
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             setup_tray(&handle).map_err(|error| anyhow!(error))?;
 
@@ -516,6 +579,7 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
             app_core
                 .set_session_timeout_minutes(prefs.auto_lock_minutes)
                 .map_err(|error| anyhow!(error))?;
+
             match apply_launch_at_startup_preference(&handle, prefs.launch_at_startup) {
                 Ok(actual) if actual != prefs.launch_at_startup => {
                     let _ = state.update(|preferences| {
@@ -527,17 +591,20 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
                     eprintln!("Failed to apply autostart preference: {error:#}");
                 }
             }
+
             if let Err(error) =
                 update_global_shortcut(&handle, &state, &prefs.global_toggle_shortcut)
             {
-                let message = format!("{error}");
-                let _ = state.set_shortcut_state(None, Some(message.clone()));
                 eprintln!(
-                    "Failed to register global shortcut '{}': {message}",
+                    "Failed to register global shortcut '{}': {error:#}",
                     prefs.global_toggle_shortcut
                 );
             }
+
             apply_preferences_to_main_window(&handle, &prefs).map_err(|error| anyhow!(error))?;
+            if start_hidden && let Ok(window) = main_window(&handle) {
+                let _ = window.hide();
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -549,15 +616,11 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let state = window.state::<DesktopShellState>();
-                let _ = schedule_hide_grace_from_prefs(&state);
-                let _ = window.hide();
+                let _ = hide_main_window(window.app_handle());
             }
             WindowEvent::Resized(_) => {
                 if window.is_minimized().unwrap_or(false) {
-                    let state = window.state::<DesktopShellState>();
-                    let _ = schedule_hide_grace_from_prefs(&state);
-                    let _ = window.hide();
+                    let _ = hide_main_window(window.app_handle());
                 }
             }
             _ => {}
@@ -567,6 +630,8 @@ pub fn run(vault_path: PathBuf) -> Result<()> {
             setup_vault,
             unlock_vault,
             lock_vault,
+            mark_clipboard_sensitive,
+            clear_sensitive_clipboard,
             list_entries,
             upsert_entry,
             delete_entry,
@@ -596,15 +661,13 @@ fn setup_tray(app: &AppHandle) -> Result<()> {
     let toggle = MenuItem::with_id(app, MENU_TOGGLE, "唤起 / 隐藏", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, MENU_LOCK, "锁定密码库", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "退出 Vault Nova", true, None::<&str>)?;
-
     let separator = PredefinedMenuItem::separator(app)?;
-
     let menu = Menu::with_items(app, &[&toggle, &lock, &separator, &quit])?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("Vault Nova")
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -630,18 +693,26 @@ fn handle_menu_action(app: &AppHandle, action_id: &str) -> Result<()> {
             let _ = toggle_main_visibility(app)?;
         }
         MENU_LOCK => {
-            let app_core = app.state::<AppCore>();
-            app_core.lock()?;
-            let state = app.state::<DesktopShellState>();
-            let _ = state.clear_hide_grace_lock();
+            lock_and_notify(app, Some("manual"))?;
             summon_main_window(app)?;
         }
         MENU_QUIT => {
+            app.state::<DesktopShellState>().clear_clipboard_if_dirty();
+            let _ = app.state::<AppCore>().lock();
             app.exit(0);
         }
         _ => {}
     }
+    Ok(())
+}
 
+fn lock_and_notify(app: &AppHandle, reason: Option<&str>) -> Result<()> {
+    let app_core = app.state::<AppCore>();
+    app_core.lock()?;
+    let state = app.state::<DesktopShellState>();
+    let _ = state.clear_hide_grace_lock();
+    state.clear_clipboard_if_dirty();
+    let _ = app.emit(EVENT_VAULT_LOCKED, reason.unwrap_or(""));
     Ok(())
 }
 
@@ -653,11 +724,29 @@ fn apply_preferences_to_main_window(app: &AppHandle, prefs: &DesktopPreferences)
     Ok(())
 }
 
+fn hide_main_window(app: &AppHandle) -> Result<()> {
+    let state = app.state::<DesktopShellState>();
+    let prefs = state.snapshot()?;
+    let minutes = prefs
+        .hide_grace_minutes
+        .min(prefs.auto_lock_minutes)
+        .min(MAX_TIMEOUT_MINUTES);
+
+    if minutes == 0 {
+        lock_and_notify(app, Some("hide"))?;
+    } else {
+        state.schedule_hide_grace_lock(minutes.saturating_mul(60))?;
+    }
+
+    let window = main_window(app)?;
+    window.hide().context("failed to hide main window")?;
+    Ok(())
+}
+
 fn summon_main_window(app: &AppHandle) -> Result<()> {
     let state = app.state::<DesktopShellState>();
     if state.should_lock_after_hide_grace()? {
-        let app_core = app.state::<AppCore>();
-        app_core.lock()?;
+        lock_and_notify(app, Some("grace"))?;
     }
 
     let window = main_window(app)?;
@@ -682,9 +771,7 @@ fn toggle_main_visibility(app: &AppHandle) -> Result<bool> {
         .is_visible()
         .context("failed to inspect visibility")?
     {
-        let state = app.state::<DesktopShellState>();
-        let _ = schedule_hide_grace_from_prefs(&state);
-        window.hide().context("failed to hide main window")?;
+        hide_main_window(app)?;
         Ok(false)
     } else {
         summon_main_window(app)?;
@@ -699,45 +786,31 @@ fn update_global_shortcut(
 ) -> Result<()> {
     let normalized = shortcut.trim();
     if normalized.is_empty() {
-        let _ = state.set_shortcut_state(None, Some("global shortcut cannot be empty".to_string()));
+        let _ = state.set_shortcut_state(None, Some("全局快捷键不能为空".to_string()));
         return Err(anyhow!("global shortcut cannot be empty"));
     }
 
-    let guard = state
-        .registered_shortcut
-        .lock()
-        .map_err(|_| anyhow!("registered shortcut lock poisoned"))?;
-    let current = guard.clone();
-    drop(guard);
-
+    let current = state.registered_shortcut()?;
     if let Some(existing) = current.as_ref() {
-        if existing == normalized {
-            let _ = state.set_shortcut_state(Some(existing.clone()), None);
+        if existing.eq_ignore_ascii_case(normalized) {
+            state.set_shortcut_state(Some(existing.clone()), None)?;
             return Ok(());
         }
-
         let _ = app.global_shortcut().unregister(existing.as_str());
     }
 
     if let Err(error) = app.global_shortcut().register(normalized) {
-        let _ = state.set_shortcut_state(
-            None,
-            Some(format!(
-                "快捷键 '{normalized}' 注册失败，可能与系统或其他软件冲突"
-            )),
-        );
-        return Err(anyhow!(
-            "failed to register shortcut '{normalized}': {error}"
-        ));
+        // Restore the previous working shortcut instead of leaving none registered.
+        let restored = current
+            .as_deref()
+            .filter(|prev| app.global_shortcut().register(*prev).is_ok())
+            .map(str::to_string);
+        let message = format!("快捷键 '{normalized}' 注册失败，可能与系统或其他软件冲突");
+        let _ = state.set_shortcut_state(restored, Some(message.clone()));
+        return Err(anyhow!("{message}: {error}"));
     }
 
-    let mut guard = state
-        .registered_shortcut
-        .lock()
-        .map_err(|_| anyhow!("registered shortcut lock poisoned"))?;
-    *guard = Some(normalized.to_string());
-    drop(guard);
-    let _ = state.set_shortcut_state(Some(normalized.to_string()), None);
+    state.set_shortcut_state(Some(normalized.to_string()), None)?;
     Ok(())
 }
 
@@ -767,11 +840,11 @@ fn apply_launch_at_startup_preference(app: &AppHandle, enabled: bool) -> Result<
     query_launch_at_startup_state(app)
 }
 
-fn apply_picker_hint(
-    mut dialog: rfd::FileDialog,
+fn apply_async_picker_hint(
+    mut dialog: rfd::AsyncFileDialog,
     hint_path: Option<&str>,
     include_file_name: bool,
-) -> rfd::FileDialog {
+) -> rfd::AsyncFileDialog {
     let Some(raw_hint) = hint_path.map(str::trim).filter(|value| !value.is_empty()) else {
         return dialog;
     };
@@ -785,32 +858,110 @@ fn apply_picker_hint(
         }
     }
 
-    if include_file_name {
-        if let Some(file_name) = hint
+    if include_file_name
+        && let Some(file_name) = hint
             .file_name()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
-        {
-            dialog = dialog.set_file_name(file_name);
-        }
+    {
+        dialog = dialog.set_file_name(file_name);
     }
 
     dialog
 }
 
-fn schedule_hide_grace_from_prefs(state: &DesktopShellState) -> Result<()> {
-    let prefs = state.snapshot()?;
-    let minutes = prefs
-        .hide_grace_minutes
-        .min(prefs.auto_lock_minutes)
-        .min(120);
-    let seconds = minutes.saturating_mul(60);
-    state.schedule_hide_grace_lock(seconds)
+#[cfg(target_os = "windows")]
+fn clear_system_clipboard() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+    }
+
+    // SAFETY: Standard Win32 clipboard clearing with a null owner window.
+    unsafe {
+        if OpenClipboard(core::ptr::null_mut()) != 0 {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
 }
 
-fn current_timestamp() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is set before Unix epoch")?
-        .as_secs())
+#[cfg(not(target_os = "windows"))]
+fn clear_system_clipboard() {}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tempfile::tempdir;
+
+    use super::{DesktopShellState, HideGraceDeadline};
+    use crate::desktop_prefs::DesktopPreferences;
+
+    #[test]
+    fn hide_grace_deadline_tracks_expiration_and_clear() {
+        let dir = tempdir().expect("temp dir should be created");
+        let state = DesktopShellState::new(&dir.path().join("vault.json"));
+
+        assert!(
+            !state
+                .should_lock_after_hide_grace()
+                .expect("check should succeed")
+        );
+
+        state
+            .schedule_hide_grace_lock(60)
+            .expect("schedule should succeed");
+        assert!(
+            !state
+                .should_lock_after_hide_grace()
+                .expect("check should succeed")
+        );
+
+        {
+            let mut guard = state
+                .hide_grace_deadline
+                .lock()
+                .expect("lock should succeed");
+            *guard = Some(HideGraceDeadline {
+                mono: Instant::now() - Duration::from_secs(1),
+                wall: 0,
+            });
+        }
+        assert!(
+            state
+                .should_lock_after_hide_grace()
+                .expect("check should succeed")
+        );
+        assert!(
+            !state
+                .should_lock_after_hide_grace()
+                .expect("should reset after firing")
+        );
+    }
+
+    #[test]
+    fn shell_state_replace_persists_and_sanitizes() {
+        let dir = tempdir().expect("temp dir should be created");
+        let state = DesktopShellState::new(&dir.path().join("vault.json"));
+
+        let saved = state
+            .replace(DesktopPreferences {
+                always_on_top: true,
+                auto_lock_minutes: 10,
+                hide_grace_minutes: 30,
+                global_toggle_shortcut: "  Ctrl+Alt+V  ".to_string(),
+                launch_at_startup: false,
+            })
+            .expect("replace should succeed");
+
+        assert_eq!(saved.auto_lock_minutes, 10);
+        assert_eq!(saved.hide_grace_minutes, 10);
+        assert_eq!(saved.global_toggle_shortcut, "Ctrl+Alt+V");
+
+        let reloaded = DesktopShellState::new(&dir.path().join("vault.json"));
+        assert_eq!(reloaded.snapshot().expect("snapshot should succeed"), saved);
+    }
 }

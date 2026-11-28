@@ -1,8 +1,3 @@
-/**
- * View utilities: DOM access, icons, toasts, dialogs, clipboard, formatting.
- * No application state lives here.
- */
-
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -21,8 +16,6 @@ export function debounce(fn, wait = 120) {
     timer = setTimeout(() => fn(...args), wait);
   };
 }
-
-/* Text & identity -------------------------------------------------------- */
 
 export function initials(text) {
   const value = (text || "").trim();
@@ -64,8 +57,6 @@ export function highlight(text, terms) {
   return fragment;
 }
 
-/* Dates ------------------------------------------------------------------ */
-
 export function formatTimestamp(seconds) {
   if (!seconds) return "未知";
   return new Date(seconds * 1000).toLocaleString("zh-CN", {
@@ -94,20 +85,22 @@ export function formatCountdown(totalSeconds) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-/* Password strength ------------------------------------------------------ */
-
 const STRENGTH_LABELS = ["尚未填写", "弱", "较弱", "强", "很强"];
 
 export function passwordStrength(password) {
   if (!password) return { level: 0, bits: 0, label: STRENGTH_LABELS[0] };
 
+  const chars = Array.from(password);
   let pool = 0;
   if (/[a-z]/.test(password)) pool += 26;
   if (/[A-Z]/.test(password)) pool += 26;
   if (/[0-9]/.test(password)) pool += 10;
   if (/[^a-zA-Z0-9]/.test(password)) pool += 33;
 
-  const bits = Math.round(password.length * Math.log2(Math.max(pool, 1)));
+  const uniqueRatio = new Set(chars).size / chars.length;
+  const effectiveLength = chars.length * (0.35 + 0.65 * uniqueRatio);
+  const bits = Math.round(effectiveLength * Math.log2(Math.max(pool, 1)));
+
   let level = 1;
   if (bits >= 50) level = 2;
   if (bits >= 72) level = 3;
@@ -128,14 +121,12 @@ export function paintStrength(root, result) {
   }
 }
 
-/* Clipboard -------------------------------------------------------------- */
-
 export async function copyToClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    /* fall through to the legacy path */
+    // Fallback for environments where Clipboard API is restricted.
   }
 
   try {
@@ -154,8 +145,6 @@ export async function copyToClipboard(text) {
     return false;
   }
 }
-
-/* Toasts ----------------------------------------------------------------- */
 
 const TOAST_ICONS = { ok: "check", error: "alert", warn: "alert", info: "info" };
 
@@ -184,8 +173,6 @@ export function toast(message, tone = "ok") {
   }, 2600);
 }
 
-/* Confirm dialog --------------------------------------------------------- */
-
 const confirmDialog = $("#confirm-dialog");
 const confirmTitle = $("#confirm-title");
 const confirmMessage = $("#confirm-message");
@@ -197,7 +184,7 @@ function settleConfirm(value) {
   if (!confirmResolve) return;
   const resolve = confirmResolve;
   confirmResolve = null;
-  if (confirmDialog.open) confirmDialog.close();
+  if (confirmDialog?.open) confirmDialog.close();
   resolve(value);
 }
 
@@ -208,6 +195,13 @@ confirmDialog?.addEventListener("cancel", (event) => {
   settleConfirm(false);
 });
 confirmDialog?.addEventListener("close", () => settleConfirm(false));
+confirmDialog?.addEventListener("click", (event) => {
+  if (event.target === confirmDialog) settleConfirm(false);
+});
+
+export function cancelConfirm() {
+  settleConfirm(false);
+}
 
 export function confirmAction({
   title = "确认操作",

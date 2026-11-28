@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::password;
-use crate::vault::{self, Entry};
+use crate::vault::{self, Entry, KEY_LEN, SALT_LEN, current_timestamp, normalize_notes};
 
 const DEFAULT_SESSION_TTL_SECONDS: u64 = 5 * 60;
 const PLAIN_VAULT_FORMAT: &str = "vault-nova-plain-v1";
@@ -36,13 +36,50 @@ enum PlainVaultImport {
 
 pub struct AppCore {
     vault_path: PathBuf,
+    vault_io_lock: Mutex<()>,
     session: Mutex<Option<Session>>,
     session_ttl_seconds: Mutex<u64>,
 }
 
 struct Session {
-    master_password: Zeroizing<String>,
-    expires_at: u64,
+    salt: [u8; SALT_LEN],
+    key: Zeroizing<[u8; KEY_LEN]>,
+    expires_at_mono: Instant,
+    expires_at_wall: u64,
+}
+
+impl Session {
+    fn new(salt: [u8; SALT_LEN], key: Zeroizing<[u8; KEY_LEN]>, ttl_seconds: u64) -> Result<Self> {
+        let now_wall = current_timestamp()?;
+        Ok(Self {
+            salt,
+            key,
+            expires_at_mono: Instant::now() + Duration::from_secs(ttl_seconds),
+            expires_at_wall: now_wall.saturating_add(ttl_seconds),
+        })
+    }
+
+    fn remaining_seconds(&self, now_mono: Instant, now_wall: u64) -> Option<u64> {
+        if now_mono >= self.expires_at_mono || now_wall >= self.expires_at_wall {
+            return None;
+        }
+        let mono_left = self.expires_at_mono.duration_since(now_mono).as_secs();
+        let wall_left = self.expires_at_wall.saturating_sub(now_wall);
+        let remaining = mono_left.min(wall_left);
+        (remaining > 0).then_some(remaining)
+    }
+
+    fn extend(&mut self, ttl_seconds: u64) -> Result<()> {
+        let now_wall = current_timestamp()?;
+        self.expires_at_mono = Instant::now() + Duration::from_secs(ttl_seconds);
+        self.expires_at_wall = now_wall.saturating_add(ttl_seconds);
+        Ok(())
+    }
+
+    fn clear(mut self) {
+        self.salt.zeroize();
+        self.key.zeroize();
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +94,7 @@ impl AppCore {
     pub fn new(vault_path: PathBuf) -> Self {
         Self {
             vault_path,
+            vault_io_lock: Mutex::new(()),
             session: Mutex::new(None),
             session_ttl_seconds: Mutex::new(DEFAULT_SESSION_TTL_SECONDS),
         }
@@ -76,13 +114,19 @@ impl AppCore {
             *guard = ttl;
         }
 
-        let now = current_timestamp()?;
+        let now_mono = Instant::now();
+        let now_wall = current_timestamp()?;
         let mut session_guard = self
             .session
             .lock()
             .map_err(|_| anyhow!("session lock poisoned"))?;
+
         if let Some(session) = session_guard.as_mut() {
-            session.expires_at = now + ttl;
+            if session.remaining_seconds(now_mono, now_wall).is_some() {
+                session.extend(ttl)?;
+            } else if let Some(expired) = session_guard.take() {
+                expired.clear();
+            }
         }
 
         Ok(minutes)
@@ -90,27 +134,21 @@ impl AppCore {
 
     pub fn status(&self) -> Result<AppStatus> {
         let initialized = self.vault_path.exists();
-        let now = current_timestamp()?;
+        let now_mono = Instant::now();
+        let now_wall = current_timestamp()?;
 
         let mut guard = self
             .session
             .lock()
             .map_err(|_| anyhow!("session lock poisoned"))?;
 
-        let mut unlocked = false;
-        let mut expires_in_seconds = None;
+        let expires_in_seconds = guard
+            .as_ref()
+            .and_then(|session| session.remaining_seconds(now_mono, now_wall));
 
-        if let Some(session) = guard.as_ref() {
-            if session.expires_at > now {
-                unlocked = true;
-                expires_in_seconds = Some(session.expires_at - now);
-            }
-        }
-
-        if !unlocked {
-            if let Some(mut expired_session) = guard.take() {
-                expired_session.master_password.zeroize();
-            }
+        let unlocked = expires_in_seconds.is_some();
+        if !unlocked && let Some(expired) = guard.take() {
+            expired.clear();
         }
 
         Ok(AppStatus {
@@ -122,6 +160,11 @@ impl AppCore {
     }
 
     pub fn setup(&self, master_password: String, confirm_password: String) -> Result<()> {
+        let _io_guard = self
+            .vault_io_lock
+            .lock()
+            .map_err(|_| anyhow!("vault io lock poisoned"))?;
+
         if self.vault_path.exists() {
             bail!("vault already exists")
         }
@@ -136,12 +179,16 @@ impl AppCore {
             bail!("passwords do not match")
         }
 
-        vault::create_new(&self.vault_path, master_password.as_str())?;
-        self.set_session(master_password.as_str().to_string())?;
-        Ok(())
+        let (salt, key) = vault::create_new(&self.vault_path, master_password.as_str())?;
+        self.set_session(salt, key)
     }
 
     pub fn unlock(&self, master_password: String) -> Result<()> {
+        let _io_guard = self
+            .vault_io_lock
+            .lock()
+            .map_err(|_| anyhow!("vault io lock poisoned"))?;
+
         if !self.vault_path.exists() {
             bail!("vault does not exist")
         }
@@ -151,10 +198,9 @@ impl AppCore {
             bail!("master password cannot be empty")
         }
 
-        vault::open(&self.vault_path, master_password.as_str())
+        let unlocked = vault::open(&self.vault_path, master_password.as_str())
             .context("wrong master password or corrupted vault")?;
-        self.set_session(master_password.as_str().to_string())?;
-        Ok(())
+        self.set_session(unlocked.salt, unlocked.key)
     }
 
     pub fn lock(&self) -> Result<()> {
@@ -162,21 +208,17 @@ impl AppCore {
             .session
             .lock()
             .map_err(|_| anyhow!("session lock poisoned"))?;
-        if let Some(mut session) = guard.take() {
-            session.master_password.zeroize();
+        if let Some(session) = guard.take() {
+            session.clear();
         }
         Ok(())
     }
 
     pub fn list_entries(&self) -> Result<Vec<Entry>> {
-        self.with_master_password(|master_password| {
-            let mut unlocked = vault::open(&self.vault_path, master_password)?;
-            unlocked.data.entries.sort_by(|left, right| {
-                left.service
-                    .cmp(&right.service)
-                    .then(left.username.cmp(&right.username))
-            });
-            Ok(unlocked.data.entries)
+        self.with_session_key(|salt, key| {
+            let mut data = vault::open_with_key(&self.vault_path, salt, key)?;
+            data.sort_entries();
+            Ok(data.entries)
         })
     }
 
@@ -190,53 +232,24 @@ impl AppCore {
     ) -> Result<()> {
         let service = service.trim().to_string();
         let username = username.trim().to_string();
+        let notes = normalize_notes(notes);
 
         if service.is_empty() || username.is_empty() || password_text.is_empty() {
             bail!("service, username and password are required")
         }
 
-        self.with_master_password(|master_password| {
-            let mut unlocked = vault::open(&self.vault_path, master_password)?;
+        self.with_session_key(|salt, key| {
+            let mut data = vault::open_with_key(&self.vault_path, salt, key)?;
             let updated_at = current_timestamp()?;
-
-            // The entry identity is (service, username). Renaming either field moves
-            // the entry, so drop the record it replaced instead of appending a copy.
-            if let Some((original_service, original_username)) = original {
-                let original_service = original_service.trim().to_string();
-                let original_username = original_username.trim().to_string();
-                if !(original_service == service && original_username == username) {
-                    unlocked.data.entries.retain(|entry| {
-                        !(entry.service == original_service && entry.username == original_username)
-                    });
-                }
-            }
-
-            if let Some(existing) = unlocked
-                .data
-                .entries
-                .iter_mut()
-                .find(|entry| entry.service == service && entry.username == username)
-            {
-                existing.password = password_text;
-                existing.notes = notes;
-                existing.updated_at = updated_at;
-            } else {
-                unlocked.data.entries.push(Entry {
-                    service,
-                    username,
-                    password: password_text,
-                    notes,
-                    updated_at,
-                });
-            }
-
-            vault::save(
-                &self.vault_path,
-                master_password,
-                &unlocked.salt,
-                &unlocked.data,
-            )?;
-            Ok(())
+            data.upsert_entry(
+                service,
+                username,
+                password_text,
+                notes,
+                updated_at,
+                original,
+            );
+            vault::save_with_key(&self.vault_path, key, salt, &data)
         })
     }
 
@@ -245,31 +258,18 @@ impl AppCore {
         if service.is_empty() {
             bail!("service is required")
         }
+        let username = username
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
 
-        self.with_master_password(|master_password| {
-            let mut unlocked = vault::open(&self.vault_path, master_password)?;
-            let before = unlocked.data.entries.len();
-
-            unlocked.data.entries.retain(|entry| {
-                if let Some(ref username) = username {
-                    !(entry.service == service && entry.username == *username)
-                } else {
-                    entry.service != service
-                }
-            });
-
-            let removed = before.saturating_sub(unlocked.data.entries.len());
+        self.with_session_key(|salt, key| {
+            let mut data = vault::open_with_key(&self.vault_path, salt, key)?;
+            let removed = data.delete_entries(&service, username.as_deref());
             if removed == 0 {
                 bail!("no matching entry found")
             }
 
-            vault::save(
-                &self.vault_path,
-                master_password,
-                &unlocked.salt,
-                &unlocked.data,
-            )?;
-
+            vault::save_with_key(&self.vault_path, key, salt, &data)?;
             Ok(removed)
         })
     }
@@ -280,42 +280,35 @@ impl AppCore {
         include_numbers: bool,
         include_symbols: bool,
     ) -> Result<String> {
-        self.ensure_unlocked()?;
+        self.touch_session()?;
         password::generate_password(length, include_numbers, include_symbols)
     }
 
     pub fn export_plain_json(&self, path: PathBuf) -> Result<(PathBuf, usize)> {
         let resolved_path = self.resolve_transfer_path(&path);
 
-        let entries_len = self.with_master_password(|master_password| {
-            let mut unlocked = vault::open(&self.vault_path, master_password)?;
-            unlocked.data.entries.sort_by(|left, right| {
-                left.service
-                    .cmp(&right.service)
-                    .then(left.username.cmp(&right.username))
-            });
+        let entries_len = self.with_session_key(|salt, key| {
+            let mut data = vault::open_with_key(&self.vault_path, salt, key)?;
+            data.sort_entries();
 
             let plain = PlainVaultFile {
                 format: PLAIN_VAULT_FORMAT.to_string(),
                 exported_at: current_timestamp()?,
-                entries: unlocked.data.entries,
+                entries: data.entries,
             };
 
-            let serialized = serde_json::to_vec_pretty(&plain)
-                .context("failed to serialize plain vault file")?;
-            if let Some(parent) = resolved_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("failed to create export directory {}", parent.display())
-                    })?;
-                }
-            }
-            fs::write(&resolved_path, serialized).with_context(|| {
-                format!(
-                    "failed to write exported vault at {}",
-                    resolved_path.display()
-                )
-            })?;
+            let serialized = Zeroizing::new(
+                serde_json::to_vec_pretty(&plain)
+                    .context("failed to serialize plain vault file")?,
+            );
+            vault::atomic_write(&resolved_path, &serialized, "exported vault").with_context(
+                || {
+                    format!(
+                        "failed to write exported vault at {}",
+                        resolved_path.display()
+                    )
+                },
+            )?;
 
             Ok(plain.entries.len())
         })?;
@@ -325,22 +318,22 @@ impl AppCore {
 
     pub fn import_plain_json(&self, path: PathBuf) -> Result<(PathBuf, usize)> {
         let resolved_path = self.resolve_transfer_path(&path);
-        let raw = fs::read(&resolved_path).with_context(|| {
+        let raw = Zeroizing::new(fs::read(&resolved_path).with_context(|| {
             format!("failed to read import file at {}", resolved_path.display())
-        })?;
-        let raw = strip_utf8_bom(&raw);
+        })?);
+        let content = strip_utf8_bom(&raw);
 
-        let imported = serde_json::from_slice::<PlainVaultImport>(raw)
+        let imported = serde_json::from_slice::<PlainVaultImport>(content)
             .context("plain vault JSON format is invalid")?;
 
         let entries = match imported {
             PlainVaultImport::File(file) => {
-                if let Some(format) = file.format.as_deref() {
-                    if format != PLAIN_VAULT_FORMAT {
-                        bail!(
-                            "unsupported plain vault format '{format}', expected '{PLAIN_VAULT_FORMAT}'"
-                        )
-                    }
+                if let Some(format) = file.format.as_deref()
+                    && format != PLAIN_VAULT_FORMAT
+                {
+                    bail!(
+                        "unsupported plain vault format '{format}', expected '{PLAIN_VAULT_FORMAT}'"
+                    )
                 }
                 file.entries
             }
@@ -350,41 +343,69 @@ impl AppCore {
         let normalized_entries = normalize_import_entries(entries)?;
         let imported_len = normalized_entries.len();
 
-        self.with_master_password(|master_password| {
-            let mut unlocked = vault::open(&self.vault_path, master_password)?;
-            unlocked.data.entries = normalized_entries;
-            vault::save(
-                &self.vault_path,
-                master_password,
-                &unlocked.salt,
-                &unlocked.data,
-            )
+        self.with_session_key(|salt, key| {
+            let mut data = vault::open_with_key(&self.vault_path, salt, key)?;
+            data.entries = normalized_entries;
+            vault::save_with_key(&self.vault_path, key, salt, &data)
         })?;
 
         Ok((resolved_path, imported_len))
     }
 
-    fn set_session(&self, master_password: String) -> Result<()> {
+    fn set_session(&self, salt: [u8; SALT_LEN], key: Zeroizing<[u8; KEY_LEN]>) -> Result<()> {
         let ttl = self.session_ttl_seconds()?;
-        let expires_at = current_timestamp()? + ttl;
+        let next = Session::new(salt, key, ttl)?;
         let mut guard = self
             .session
             .lock()
             .map_err(|_| anyhow!("session lock poisoned"))?;
 
-        if let Some(mut old_session) = guard.take() {
-            old_session.master_password.zeroize();
+        if let Some(old_session) = guard.take() {
+            old_session.clear();
         }
-
-        *guard = Some(Session {
-            master_password: Zeroizing::new(master_password),
-            expires_at,
-        });
+        *guard = Some(next);
         Ok(())
     }
 
-    fn ensure_unlocked(&self) -> Result<()> {
-        self.with_master_password(|_| Ok(()))
+    fn touch_session(&self) -> Result<()> {
+        let _ = self.extract_session_key()?;
+        Ok(())
+    }
+
+    fn extract_session_key(&self) -> Result<([u8; SALT_LEN], Zeroizing<[u8; KEY_LEN]>)> {
+        let now_mono = Instant::now();
+        let now_wall = current_timestamp()?;
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("session lock poisoned"))?;
+
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("vault is locked, please unlock first"))?;
+
+        if session.remaining_seconds(now_mono, now_wall).is_none() {
+            if let Some(expired) = guard.take() {
+                expired.clear();
+            }
+            bail!("session expired, please unlock again")
+        }
+
+        let ttl = self.session_ttl_seconds()?;
+        session.extend(ttl)?;
+        Ok((session.salt, session.key.clone()))
+    }
+
+    fn with_session_key<T>(
+        &self,
+        f: impl FnOnce(&[u8; SALT_LEN], &[u8; KEY_LEN]) -> Result<T>,
+    ) -> Result<T> {
+        let _io_guard = self
+            .vault_io_lock
+            .lock()
+            .map_err(|_| anyhow!("vault io lock poisoned"))?;
+        let (salt, key) = self.extract_session_key()?;
+        f(&salt, &key)
     }
 
     fn resolve_transfer_path(&self, path: &Path) -> PathBuf {
@@ -398,31 +419,6 @@ impl AppCore {
         }
     }
 
-    fn with_master_password<T>(&self, f: impl FnOnce(&str) -> Result<T>) -> Result<T> {
-        let now = current_timestamp()?;
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| anyhow!("session lock poisoned"))?;
-
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| anyhow!("vault is locked, please unlock first"))?;
-
-        if session.expires_at <= now {
-            if let Some(mut expired) = guard.take() {
-                expired.master_password.zeroize();
-            }
-            bail!("session expired, please unlock again")
-        }
-
-        let ttl = self.session_ttl_seconds()?;
-        session.expires_at = now + ttl;
-        let master_password = session.master_password.clone();
-        drop(guard);
-        f(master_password.as_str())
-    }
-
     fn session_ttl_seconds(&self) -> Result<u64> {
         let guard = self
             .session_ttl_seconds
@@ -430,13 +426,6 @@ impl AppCore {
             .map_err(|_| anyhow!("session ttl lock poisoned"))?;
         Ok(*guard)
     }
-}
-
-fn current_timestamp() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is set before Unix epoch")?
-        .as_secs())
 }
 
 fn strip_utf8_bom(raw: &[u8]) -> &[u8] {
@@ -455,15 +444,7 @@ fn normalize_import_entries(entries: Vec<Entry>) -> Result<Vec<Entry>> {
             bail!("imported entries must include non-empty service, username and password")
         }
 
-        entry.notes = entry.notes.and_then(|notes| {
-            let trimmed = notes.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        });
-
+        entry.notes = normalize_notes(entry.notes.take());
         if entry.updated_at == 0 {
             entry.updated_at = now;
         }
@@ -478,6 +459,7 @@ fn normalize_import_entries(entries: Vec<Entry>) -> Result<Vec<Entry>> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use tempfile::tempdir;
 
@@ -516,17 +498,17 @@ mod tests {
     }
 
     #[test]
-    fn entry_crud_requires_unlock() {
+    fn entry_crud_rename_and_notes_normalization() {
         let (_dir, path) = vault_path();
         let app = AppCore::new(path);
         app.setup("master-pass".to_string(), "master-pass".to_string())
             .expect("setup should work");
 
         app.upsert_entry(
-            "github".to_string(),
-            "alice".to_string(),
+            " github ".to_string(),
+            " alice ".to_string(),
             "secret".to_string(),
-            Some("with otp".to_string()),
+            Some("   ".to_string()),
             None,
         )
         .expect("upsert should work");
@@ -534,6 +516,24 @@ mod tests {
         let entries = app.list_entries().expect("list should work");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].service, "github");
+        assert_eq!(entries[0].username, "alice");
+        assert_eq!(entries[0].notes, None);
+
+        // Rename moves the entry rather than duplicating it.
+        app.upsert_entry(
+            "github::work".to_string(),
+            "alice@corp".to_string(),
+            "secret-2".to_string(),
+            Some(" with otp ".to_string()),
+            Some(("github".to_string(), "alice".to_string())),
+        )
+        .expect("rename should work");
+
+        let renamed = app.list_entries().expect("list should work");
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].service, "github::work");
+        assert_eq!(renamed[0].username, "alice@corp");
+        assert_eq!(renamed[0].notes.as_deref(), Some("with otp"));
 
         app.lock().expect("lock should work");
         assert!(app.list_entries().is_err());
@@ -541,9 +541,28 @@ mod tests {
         app.unlock("master-pass".to_string())
             .expect("unlock should work");
         let removed = app
-            .delete_entry("github".to_string(), Some("alice".to_string()))
+            .delete_entry("github::work".to_string(), Some(" alice@corp ".to_string()))
             .expect("delete should work");
         assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn timeout_update_does_not_resurrect_expired_session() {
+        let (_dir, path) = vault_path();
+        let app = AppCore::new(path);
+        app.setup("master-pass".to_string(), "master-pass".to_string())
+            .expect("setup should work");
+
+        {
+            let mut guard = app.session.lock().expect("session lock should succeed");
+            let session = guard.as_mut().expect("session should exist");
+            session.expires_at_mono = Instant::now() - Duration::from_secs(1);
+        }
+
+        app.set_session_timeout_minutes(10)
+            .expect("timeout update should succeed");
+        let status = app.status().expect("status should load");
+        assert!(!status.unlocked);
     }
 
     #[test]
@@ -554,12 +573,11 @@ mod tests {
             .expect("setup should work");
         app.lock().expect("lock should work");
 
-        let result = app.unlock("wrong-pass".to_string());
-        assert!(result.is_err());
+        assert!(app.unlock("wrong-pass".to_string()).is_err());
     }
 
     #[test]
-    fn export_and_import_plain_json_work() {
+    fn export_and_import_plain_json_with_bom_work() {
         let (dir, path) = vault_path();
         let app = AppCore::new(path);
         app.setup("master-pass".to_string(), "master-pass".to_string())
@@ -586,23 +604,8 @@ mod tests {
         assert!(exported_raw.contains("secret-1"));
 
         let import_path = dir.path().join("import.json");
-        fs::write(
-            &import_path,
-            r#"{
-  "format": "vault-nova-plain-v1",
-  "exported_at": 1,
-  "entries": [
-    {
-      "service": "gitlab",
-      "username": "bob",
-      "password": "secret-2",
-      "notes": "from import",
-      "updated_at": 2
-    }
-  ]
-}"#,
-        )
-        .expect("import file should be written");
+        let bom_payload = "\u{feff}{\n  \"format\": \"vault-nova-plain-v1\",\n  \"exported_at\": 1,\n  \"entries\": [\n    {\n      \"service\": \" gitlab \",\n      \"username\": \" bob \",\n      \"password\": \"secret-2\",\n      \"notes\": \" from import \",\n      \"updated_at\": 0\n    }\n  ]\n}";
+        fs::write(&import_path, bom_payload).expect("import file should be written");
 
         let (_imported_path, imported_count) = app
             .import_plain_json(import_path)
@@ -614,5 +617,7 @@ mod tests {
         assert_eq!(entries[0].service, "gitlab");
         assert_eq!(entries[0].username, "bob");
         assert_eq!(entries[0].password, "secret-2");
+        assert_eq!(entries[0].notes.as_deref(), Some("from import"));
+        assert!(entries[0].updated_at > 0);
     }
 }

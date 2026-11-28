@@ -1,4 +1,5 @@
 /target
+/gen/schemas
 setting.json
 vault.json
 vault-plain.json

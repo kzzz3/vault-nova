@@ -1,14 +1,8 @@
-/**
- * Vault Nova — interface controller.
- *
- * Responsibilities: view state, rendering, keyboard flow, and the clipboard
- * policy. All privileged operations go through ./bridge.js.
- */
-
-import { api, bridgeReady, isSessionError } from "./bridge.js";
+import { api, bridgeReady, isSessionError, onVaultLocked } from "./bridge.js";
 import {
   $,
   $$,
+  cancelConfirm,
   confirmAction,
   copyToClipboard,
   debounce,
@@ -46,9 +40,38 @@ const DEFAULT_PREFS = {
   global_shortcut_error: null,
 };
 
+const CODE_KEY_MAP = {
+  Space: "Space",
+  Enter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Backquote: "`",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+};
+
 const collator = new Intl.Collator("zh-Hans-CN", { numeric: true, sensitivity: "base" });
 
 let clipboardTimer = 0;
+let lastCopiedSecret = "";
 
 const state = {
   view: "locked",
@@ -61,6 +84,7 @@ const state = {
   busy: false,
   sessionEndsAt: 0,
   prefs: { ...DEFAULT_PREFS },
+  shortcutDraft: DEFAULT_PREFS.global_toggle_shortcut,
   capturingShortcut: false,
   generator: { open: false, length: 20, scope: "all", preview: "" },
   clipboardDirty: false,
@@ -134,7 +158,6 @@ const refs = {
   hideGraceInput: $("#hide-grace-input"),
   alwaysOnTopToggle: $("#always-on-top-toggle"),
   launchAtStartupToggle: $("#launch-at-startup-toggle"),
-  globalShortcutInput: $("#global-shortcut-input"),
   shortcutDisplay: $("#shortcut-display"),
   captureShortcutBtn: $("#capture-shortcut-btn"),
   saveSettingsBtn: $("#save-settings-btn"),
@@ -142,11 +165,7 @@ const refs = {
   importBtn: $("#import-json-btn"),
 };
 
-/* -------------------------------------------------------------------------- */
-/* Helpers                                                                    */
-/* -------------------------------------------------------------------------- */
-
-const entryKey = (entry) => `${entry.service}::${entry.username}`;
+const entryKey = (entry) => JSON.stringify([entry.service, entry.username]);
 
 const compareEntries = (left, right) =>
   collator.compare(left.service, right.service) || collator.compare(left.username, right.username);
@@ -181,8 +200,7 @@ function searchTerms() {
 
 function clampInteger(raw, min, max) {
   const value = Number.parseInt(raw, 10);
-  if (!Number.isFinite(value)) return null;
-  if (value < min || value > max) return null;
+  if (!Number.isFinite(value) || value < min || value > max) return null;
   return value;
 }
 
@@ -205,17 +223,18 @@ function clearInvalidMarks() {
   });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Views                                                                      */
-/* -------------------------------------------------------------------------- */
+function touchSession() {
+  if (state.view !== "vault") return;
+  const minutes = state.prefs.auto_lock_minutes || DEFAULT_PREFS.auto_lock_minutes;
+  state.sessionEndsAt = Date.now() + minutes * 60 * 1000;
+  renderSession();
+}
 
 function applyAuthMode() {
   const creating = !state.initialized;
   refs.authForm.classList.remove("is-pending");
   refs.authTitle.textContent = creating ? "创建保险库" : "解锁保险库";
-  refs.authDesc.textContent = creating
-    ? "设置一个主密码，它将加密整个保险库，且无法找回。"
-    : "输入主密码以继续。";
+  refs.authDesc.textContent = creating ? "设置主密码，丢失无法找回" : "输入主密码以继续";
   refs.authSubmit.textContent = creating ? "创建并解锁" : "解锁";
   setHidden(refs.confirmField, !creating);
   setHidden(refs.masterStrength, !creating);
@@ -264,7 +283,8 @@ function showLockedView() {
   resetReveal(refs.masterPassword, refs.masterReveal);
   resetReveal(refs.confirmPassword, refs.confirmReveal);
   paintStrength(refs.masterStrength, passwordStrength(""));
-  refs.settingsDialog?.open && refs.settingsDialog.close();
+  cancelConfirm();
+  if (refs.settingsDialog?.open) refs.settingsDialog.close();
   requestAnimationFrame(focusMasterInput);
 }
 
@@ -286,10 +306,6 @@ function renderSession() {
   refs.sessionChip.classList.toggle("is-warning", remaining <= 60);
   refs.sessionChip.title = `会话剩余 ${formatCountdown(remaining)}`;
 }
-
-/* -------------------------------------------------------------------------- */
-/* Rendering                                                                  */
-/* -------------------------------------------------------------------------- */
 
 function renderList() {
   const terms = searchTerms();
@@ -317,8 +333,8 @@ function buildListEmptyState() {
   const detail = document.createElement("span");
 
   if (!state.entries.length) {
-    title.textContent = "保险库还是空的";
-    detail.textContent = "新建第一条记录，把账号安全地存在本机。";
+    title.textContent = "暂无条目";
+    detail.textContent = "新建第一条账号记录";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "btn btn-primary btn-sm";
@@ -326,8 +342,8 @@ function buildListEmptyState() {
     button.addEventListener("click", () => startNewEntry());
     nodes.push(title, detail, button);
   } else {
-    title.textContent = `没有匹配「${state.filter.trim()}」的条目`;
-    detail.textContent = "搜索范围包含服务名、用户名与备注。";
+    title.textContent = `未找到「${state.filter.trim()}」`;
+    detail.textContent = "尝试其他关键词";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "btn btn-ghost btn-sm";
@@ -395,22 +411,11 @@ function renderDetail() {
   updateDirtyState();
 }
 
-function currentIdentity() {
-  return {
-    service: refs.serviceInput.value.trim(),
-    username: refs.usernameInput.value.trim(),
-  };
-}
-
 function updateDetailHeader() {
-  const identity = currentIdentity();
+  const service = refs.serviceInput.value.trim();
   const entry = selectedEntry();
-  const title = identity.service || (entry ? entry.service : "新建条目");
-  const avatarText = identity.service
-    ? initials(identity.service)
-    : entry
-      ? initials(entry.service)
-      : "+";
+  const title = service || (entry ? entry.service : "新建条目");
+  const avatarText = service ? initials(service) : entry ? initials(entry.service) : "+";
 
   refs.detailTitle.textContent = title;
   refs.detailAvatar.style.setProperty("--avatar-hue", String(hueOf(title || "nova")));
@@ -420,7 +425,7 @@ function updateDetailHeader() {
     refs.detailSub.textContent = formatRelative(entry.updated_at);
     refs.detailSub.title = formatTimestamp(entry.updated_at);
   } else {
-    refs.detailSub.textContent = "尚未保存的新条目";
+    refs.detailSub.textContent = "未保存";
     refs.detailSub.title = "";
   }
 }
@@ -442,10 +447,6 @@ function render() {
   renderSession();
 }
 
-/* -------------------------------------------------------------------------- */
-/* Status & sessions                                                          */
-/* -------------------------------------------------------------------------- */
-
 async function refreshStatus() {
   const status = await api.status();
   state.initialized = Boolean(status.initialized);
@@ -457,20 +458,46 @@ async function refreshStatus() {
   return status;
 }
 
-function clearSensitiveClipboard() {
+async function clearSensitiveClipboard({ force = false } = {}) {
   clearTimeout(clipboardTimer);
   clipboardTimer = 0;
   if (!state.clipboardDirty) return;
+
+  const expected = lastCopiedSecret;
   state.clipboardDirty = false;
-  copyToClipboard("");
+  lastCopiedSecret = "";
+
+  if (!force && expected && document.hasFocus() && navigator.clipboard?.readText) {
+    try {
+      const current = await navigator.clipboard.readText();
+      if (current && current !== expected) {
+        return;
+      }
+    } catch {
+      // Proceed to clear when clipboard read is unavailable.
+    }
+  }
+
+  await api.clearClipboard().catch(() => {});
+  await copyToClipboard("");
 }
 
 function scheduleClipboardClear() {
   clearTimeout(clipboardTimer);
-  clipboardTimer = setTimeout(clearSensitiveClipboard, CLIPBOARD_CLEAR_MS);
+  clipboardTimer = setTimeout(() => {
+    void clearSensitiveClipboard();
+  }, CLIPBOARD_CLEAR_MS);
+}
+
+function clearGeneratorState() {
+  state.generator.preview = "";
+  refs.genPreview.textContent = "—";
+  paintStrength(refs.genStrength, passwordStrength(""));
+  closeGenerator();
 }
 
 async function lockToAuth(message = "") {
+  await clearSensitiveClipboard({ force: true });
   state.entries = [];
   state.selectedKey = "";
   state.draftOpen = false;
@@ -485,25 +512,26 @@ async function lockToAuth(message = "") {
 }
 
 async function lockVault() {
-  clearSensitiveClipboard();
+  await clearSensitiveClipboard({ force: true });
   try {
     await api.lock();
   } catch {
-    /* locking is best effort; the view locks regardless */
+    // View still locks locally even if backend was already locked.
   }
   await lockToAuth();
   toast("保险库已锁定");
 }
 
-/* -------------------------------------------------------------------------- */
-/* Entries                                                                    */
-/* -------------------------------------------------------------------------- */
-
 async function refreshEntries({ keepSelection = true } = {}) {
   const data = await api.list();
   state.entries = (data.entries || []).slice().sort(compareEntries);
+  touchSession();
 
-  if (keepSelection && state.selectedKey && !state.entries.some((entry) => entryKey(entry) === state.selectedKey)) {
+  if (
+    keepSelection &&
+    state.selectedKey &&
+    !state.entries.some((entry) => entryKey(entry) === state.selectedKey)
+  ) {
     state.selectedKey = "";
     state.draftOpen = false;
     clearFormFields();
@@ -517,7 +545,7 @@ function fillForm(entry) {
   refs.usernameInput.value = entry.username;
   refs.passwordInput.value = entry.password;
   refs.notesInput.value = entry.notes || "";
-  closeGenerator();
+  clearGeneratorState();
   resetReveal(refs.passwordInput, refs.revealPasswordBtn);
   clearInvalidMarks();
   state.baseline = formSnapshot();
@@ -531,7 +559,7 @@ function clearFormFields() {
   refs.usernameInput.value = "";
   refs.passwordInput.value = "";
   refs.notesInput.value = "";
-  closeGenerator();
+  clearGeneratorState();
   resetReveal(refs.passwordInput, refs.revealPasswordBtn);
   clearInvalidMarks();
   state.baseline = formSnapshot();
@@ -555,7 +583,7 @@ async function selectEntry(key, { force = false } = {}) {
   if (!force && isDirty()) {
     const proceed = await confirmAction({
       title: "放弃未保存的修改？",
-      message: "当前条目还有未保存的修改，切换后将丢失这些改动。",
+      message: "当前修改尚未保存，切换将丢失改动。",
       confirmLabel: "放弃修改",
       danger: true,
     });
@@ -567,7 +595,9 @@ async function selectEntry(key, { force = false } = {}) {
   fillForm(entry);
   render();
 
-  const focusTarget = refs.entryList.querySelector(`.entry[data-key="${CSS.escape(key)}"] .entry-main`);
+  const focusTarget = refs.entryList.querySelector(
+    `.entry[data-key="${CSS.escape(key)}"] .entry-main`,
+  );
   focusTarget?.focus({ preventScroll: true });
 }
 
@@ -577,7 +607,7 @@ async function startNewEntry({ focus = true } = {}) {
   if (isDirty()) {
     const proceed = await confirmAction({
       title: "放弃未保存的修改？",
-      message: "当前条目还有未保存的修改，新建后将丢失这些改动。",
+      message: "当前修改尚未保存，新建将丢失改动。",
       confirmLabel: "放弃修改",
       danger: true,
     });
@@ -596,13 +626,13 @@ function setVaultBusy(busy) {
   [refs.saveBtn, refs.generateBtn, refs.newBtn].forEach((button) => {
     button.disabled = busy;
   });
-  refs.deleteBtn.disabled = busy || !selectedEntry();
+  updateDirtyState();
 }
 
 function handleVaultError(error) {
   toast(error.message, "error");
   if (isSessionError(error)) {
-    lockToAuth("会话已过期，请重新解锁。");
+    void lockToAuth("会话已过期，请重新解锁");
   }
 }
 
@@ -631,29 +661,27 @@ async function saveEntry(event) {
     return;
   }
 
+  const nextKey = entryKey(payload);
+  const current = selectedEntry();
+  if (current && state.selectedKey !== nextKey) {
+    payload.original_service = current.service;
+    payload.original_username = current.username;
+  }
+
+  const collides =
+    nextKey !== state.selectedKey && state.entries.some((entry) => entryKey(entry) === nextKey);
+  if (collides) {
+    const proceed = await confirmAction({
+      title: "覆盖已有条目？",
+      message: `已存在「${payload.service} · ${payload.username}」，继续保存将覆盖原记录。`,
+      confirmLabel: "覆盖",
+      danger: true,
+    });
+    if (!proceed) return;
+  }
+
   setVaultBusy(true);
   try {
-    const nextKey = entryKey(payload);
-    const previous = state.selectedKey && state.selectedKey !== nextKey ? state.selectedKey : null;
-    if (previous) {
-      const [originalService, originalUsername] = previous.split("::");
-      payload.original_service = originalService;
-      payload.original_username = originalUsername;
-
-      const collides = state.entries.some(
-        (entry) => entryKey(entry) === nextKey && entryKey(entry) !== previous,
-      );
-      if (collides) {
-        const proceed = await confirmAction({
-          title: "覆盖已有条目？",
-          message: `已存在「${payload.service} · ${payload.username}」，继续保存会用它覆盖原记录。`,
-          confirmLabel: "覆盖",
-          danger: true,
-        });
-        if (!proceed) return;
-      }
-    }
-
     await api.upsert(payload);
     state.selectedKey = nextKey;
     state.draftOpen = false;
@@ -665,7 +693,6 @@ async function saveEntry(event) {
     handleVaultError(error);
   } finally {
     setVaultBusy(false);
-    updateDirtyState();
   }
 }
 
@@ -675,7 +702,7 @@ async function deleteEntry() {
 
   const proceed = await confirmAction({
     title: "删除这个条目？",
-    message: `${entry.service} · ${entry.username}。删除后无法恢复。`,
+    message: `${entry.service} · ${entry.username}，删除后无法恢复。`,
     confirmLabel: "删除",
     danger: true,
   });
@@ -723,23 +750,21 @@ async function copyValue(text, label, { sensitive = false } = {}) {
   }
   const copied = await copyToClipboard(text);
   if (!copied) {
-    toast("复制失败，请检查系统剪贴板权限", "error");
+    toast("复制失败，请检查剪贴板权限", "error");
     return;
   }
   if (sensitive) {
     state.clipboardDirty = true;
+    lastCopiedSecret = text;
+    void api.markClipboardSensitive().catch(() => {});
     scheduleClipboardClear();
-    toast(`${label}已复制 · ${CLIPBOARD_CLEAR_MS / 1000} 秒后自动清除`);
+    toast(`${label}已复制 · ${CLIPBOARD_CLEAR_MS / 1000} 秒后清除`);
   } else {
     toast(`${label}已复制`);
   }
 }
 
 const copyPassword = (password) => copyValue(password, "密码", { sensitive: true });
-
-/* -------------------------------------------------------------------------- */
-/* Generator                                                                  */
-/* -------------------------------------------------------------------------- */
 
 function syncGeneratorControls() {
   const { length, scope } = state.generator;
@@ -757,7 +782,7 @@ function openGenerator() {
   setHidden(refs.generator, false);
   refs.generateBtn.textContent = "收起";
   syncGeneratorControls();
-  regeneratePreview();
+  void regeneratePreview();
 }
 
 function closeGenerator() {
@@ -771,6 +796,7 @@ async function regeneratePreview() {
   const [numbers, symbols] = GEN_SCOPES[state.generator.scope] || GEN_SCOPES.all;
   try {
     const data = await api.generate(state.generator.length, numbers, symbols);
+    touchSession();
     state.generator.preview = data.password;
     refs.genPreview.textContent = data.password;
     paintStrength(refs.genStrength, passwordStrength(data.password));
@@ -792,10 +818,6 @@ function applyGenerated() {
   toast("已填入生成的密码");
 }
 
-/* -------------------------------------------------------------------------- */
-/* Settings                                                                   */
-/* -------------------------------------------------------------------------- */
-
 function setSettingsStatus(text, tone = "error") {
   setHidden(refs.settingsStatus, !text);
   refs.settingsStatus.textContent = text || "";
@@ -808,8 +830,8 @@ function setDataStatus(text, tone = "info") {
   refs.dataStatus.className = `setting-status${tone === "ok" ? " is-ok" : tone === "error" ? " is-error" : ""}`;
 }
 
-function renderShortcut() {
-  const parts = (state.prefs.global_toggle_shortcut || "")
+function renderShortcut(shortcut = state.shortcutDraft) {
+  const parts = (shortcut || "")
     .split("+")
     .map((part) => part.trim())
     .filter(Boolean);
@@ -820,7 +842,6 @@ function renderShortcut() {
       return key;
     }),
   );
-  refs.globalShortcutInput.value = state.prefs.global_toggle_shortcut || "";
 }
 
 function renderPreferences() {
@@ -828,7 +849,8 @@ function renderPreferences() {
   refs.hideGraceInput.value = String(state.prefs.hide_grace_minutes ?? 1);
   refs.alwaysOnTopToggle.checked = Boolean(state.prefs.always_on_top);
   refs.launchAtStartupToggle.checked = Boolean(state.prefs.launch_at_startup);
-  renderShortcut();
+  state.shortcutDraft = state.prefs.global_toggle_shortcut || DEFAULT_PREFS.global_toggle_shortcut;
+  renderShortcut(state.shortcutDraft);
 }
 
 async function refreshPreferences() {
@@ -836,7 +858,7 @@ async function refreshPreferences() {
     const prefs = await api.preferences();
     state.prefs = { ...state.prefs, ...prefs };
   } catch {
-    /* preferences are non-critical for rendering */
+    // Keep last known preferences if query fails.
   }
   renderPreferences();
 }
@@ -848,6 +870,9 @@ async function openSettings() {
   state.capturingShortcut = false;
   refs.captureShortcutBtn.textContent = "录制";
   await refreshPreferences();
+  if (state.prefs.global_shortcut_registered === false && state.prefs.global_shortcut_error) {
+    setSettingsStatus(state.prefs.global_shortcut_error);
+  }
   refs.settingsDialog.showModal();
   refs.settingsDialog.focus();
 }
@@ -855,7 +880,19 @@ async function openSettings() {
 function closeSettings() {
   state.capturingShortcut = false;
   refs.captureShortcutBtn.textContent = "录制";
+  state.shortcutDraft = state.prefs.global_toggle_shortcut || DEFAULT_PREFS.global_toggle_shortcut;
+  renderShortcut(state.shortcutDraft);
   refs.settingsDialog.close();
+}
+
+function normalizeShortcutKey(event) {
+  const { code, key } = event;
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  if (CODE_KEY_MAP[code]) return CODE_KEY_MAP[code];
+  if (key && key.length === 1 && !/\s/.test(key)) return key.toUpperCase();
+  return "";
 }
 
 function shortcutFromEvent(event) {
@@ -864,24 +901,25 @@ function shortcutFromEvent(event) {
   if (event.ctrlKey) parts.push("Ctrl");
   if (event.altKey) parts.push("Alt");
   if (event.shiftKey) parts.push("Shift");
-  if (event.metaKey) parts.push("Meta");
+  if (event.metaKey) parts.push("Super");
   if (!parts.length) return "";
-  const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-  return [...parts, key].join("+");
+  const mainKey = normalizeShortcutKey(event);
+  if (!mainKey) return "";
+  return [...parts, mainKey].join("+");
 }
 
 function startShortcutCapture() {
   state.capturingShortcut = true;
   refs.captureShortcutBtn.textContent = "等待按键…";
-  setSettingsStatus("按下组合键，例如 Ctrl+Alt+V；按 Esc 取消。", "info");
+  setSettingsStatus("按下组合键（如 Ctrl+Alt+V），按 Esc 取消", "info");
 }
 
 function finishShortcutCapture(shortcut) {
   state.capturingShortcut = false;
   refs.captureShortcutBtn.textContent = "录制";
-  state.prefs.global_toggle_shortcut = shortcut;
-  renderShortcut();
-  setSettingsStatus(`已录制约 ${shortcut}，保存后生效。`, "info");
+  state.shortcutDraft = shortcut;
+  renderShortcut(shortcut);
+  setSettingsStatus(`已录制 ${shortcut}，保存后生效`, "info");
 }
 
 async function saveSettings() {
@@ -889,12 +927,12 @@ async function saveSettings() {
 
   const autoLock = clampInteger(refs.autoLockInput.value, 1, 120);
   const hideGrace = clampInteger(refs.hideGraceInput.value, 0, 120);
-  const shortcut = (state.prefs.global_toggle_shortcut || "").trim();
+  const shortcut = (state.shortcutDraft || "").trim();
 
-  if (autoLock === null) return setSettingsStatus("自动锁定需要在 1 到 120 分钟之间。");
-  if (hideGrace === null) return setSettingsStatus("免登录时间需要在 0 到 120 分钟之间。");
-  if (hideGrace > autoLock) return setSettingsStatus("免登录时间不能超过自动锁定时间。");
-  if (!shortcut) return setSettingsStatus("全局快捷键不能为空。");
+  if (autoLock === null) return setSettingsStatus("自动锁定需在 1 到 120 分钟之间");
+  if (hideGrace === null) return setSettingsStatus("免登录时间需在 0 到 120 分钟之间");
+  if (hideGrace > autoLock) return setSettingsStatus("免登录时间不能超过自动锁定时间");
+  if (!shortcut) return setSettingsStatus("全局快捷键不能为空");
 
   refs.saveSettingsBtn.disabled = true;
   try {
@@ -921,10 +959,6 @@ async function saveSettings() {
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* Import / export                                                            */
-/* -------------------------------------------------------------------------- */
-
 function readTransferPaths() {
   try {
     return JSON.parse(localStorage.getItem(TRANSFER_KEY) || "{}") || {};
@@ -940,7 +974,7 @@ function writeTransferPath(kind, path) {
   try {
     localStorage.setItem(TRANSFER_KEY, JSON.stringify(paths));
   } catch {
-    /* a missing cache only costs a file dialog default */
+    // Ignore storage quota errors.
   }
 }
 
@@ -956,9 +990,14 @@ async function exportVault() {
 
   try {
     const result = await api.exportVault(path);
+    touchSession();
     writeTransferPath("export", result.file_path || path);
     setDataStatus(`已导出 ${result.entries} 条到 ${result.file_path}`, "ok");
   } catch (error) {
+    if (isSessionError(error)) {
+      handleVaultError(error);
+      return;
+    }
     setDataStatus(error.message, "error");
   }
 }
@@ -974,8 +1013,8 @@ async function importVault() {
   if (!path) return;
 
   const proceed = await confirmAction({
-    title: "用备份覆盖保险库？",
-    message: "导入会替换当前保险库中的全部条目，此操作无法撤销。",
+    title: "覆盖当前保险库？",
+    message: "导入将覆盖全部现有条目，无法撤销。",
     confirmLabel: "覆盖导入",
     danger: true,
   });
@@ -992,13 +1031,13 @@ async function importVault() {
     setDataStatus(`已导入 ${result.entries} 条`, "ok");
     toast("导入完成");
   } catch (error) {
+    if (isSessionError(error)) {
+      handleVaultError(error);
+      return;
+    }
     setDataStatus(error.message, "error");
   }
 }
-
-/* -------------------------------------------------------------------------- */
-/* Unlock flow                                                                */
-/* -------------------------------------------------------------------------- */
 
 async function submitAuth(event) {
   event?.preventDefault?.();
@@ -1009,7 +1048,7 @@ async function submitAuth(event) {
 
   setAuthMessage("");
   if (!password) {
-    setAuthMessage("请输入主密码。");
+    setAuthMessage("请输入主密码");
     shakeAuth();
     refs.masterPassword.focus();
     return;
@@ -1017,13 +1056,13 @@ async function submitAuth(event) {
 
   if (creating) {
     if (password.length < 8) {
-      setAuthMessage("主密码至少需要 8 个字符。");
+      setAuthMessage("主密码至少 8 个字符");
       shakeAuth();
       refs.masterPassword.focus();
       return;
     }
     if (password !== refs.confirmPassword.value) {
-      setAuthMessage("两次输入的主密码不一致。");
+      setAuthMessage("两次输入的主密码不一致");
       shakeAuth();
       refs.confirmPassword.focus();
       return;
@@ -1052,16 +1091,11 @@ async function enterVault({ announce = true } = {}) {
   showVaultView();
   state.selectedKey = "";
   state.draftOpen = false;
-  closeGenerator();
   clearFormFields();
-  await refreshStatus();
+  await Promise.all([refreshPreferences(), refreshStatus()]);
   await refreshEntries({ keepSelection: false });
   if (announce) toast("保险库已解锁");
 }
-
-/* -------------------------------------------------------------------------- */
-/* Search                                                                     */
-/* -------------------------------------------------------------------------- */
 
 function focusSearch() {
   refs.searchInput.focus();
@@ -1073,10 +1107,6 @@ function clearSearch() {
   refs.searchInput.value = "";
   renderList();
 }
-
-/* -------------------------------------------------------------------------- */
-/* Events                                                                     */
-/* -------------------------------------------------------------------------- */
 
 function bindEvents() {
   refs.authForm.addEventListener("submit", submitAuth);
@@ -1174,17 +1204,17 @@ function bindEvents() {
     if (!button) return;
     state.generator.scope = button.dataset.scope;
     syncGeneratorControls();
-    regeneratePreview();
+    void regeneratePreview();
   });
 
-  refs.regenerateBtn.addEventListener("click", regeneratePreview);
+  refs.regenerateBtn.addEventListener("click", () => void regeneratePreview());
   refs.applyGeneratedBtn.addEventListener("click", applyGenerated);
 
-  refs.newBtn.addEventListener("click", () => startNewEntry());
-  refs.deleteBtn.addEventListener("click", deleteEntry);
+  refs.newBtn.addEventListener("click", () => void startNewEntry());
+  refs.deleteBtn.addEventListener("click", () => void deleteEntry());
   refs.revertBtn.addEventListener("click", revertEntry);
-  refs.lockBtn.addEventListener("click", lockVault);
-  refs.settingsBtn.addEventListener("click", openSettings);
+  refs.lockBtn.addEventListener("click", () => void lockVault());
+  refs.settingsBtn.addEventListener("click", () => void openSettings());
 
   $$("[data-close-dialog]").forEach((button) => {
     button.addEventListener("click", () => closeSettings());
@@ -1192,6 +1222,13 @@ function bindEvents() {
   refs.settingsDialog.addEventListener("close", () => {
     state.capturingShortcut = false;
     refs.captureShortcutBtn.textContent = "录制";
+    state.shortcutDraft = state.prefs.global_toggle_shortcut || DEFAULT_PREFS.global_toggle_shortcut;
+    renderShortcut(state.shortcutDraft);
+  });
+  refs.settingsDialog.addEventListener("click", (event) => {
+    if (event.target === refs.settingsDialog && !state.capturingShortcut) {
+      closeSettings();
+    }
   });
 
   refs.captureShortcutBtn.addEventListener("click", () => {
@@ -1204,9 +1241,9 @@ function bindEvents() {
     startShortcutCapture();
   });
 
-  refs.saveSettingsBtn.addEventListener("click", saveSettings);
-  refs.exportBtn.addEventListener("click", exportVault);
-  refs.importBtn.addEventListener("click", importVault);
+  refs.saveSettingsBtn.addEventListener("click", () => void saveSettings());
+  refs.exportBtn.addEventListener("click", () => void exportVault());
+  refs.importBtn.addEventListener("click", () => void importVault());
 
   document.addEventListener("keydown", (event) => {
     if (state.capturingShortcut && refs.settingsDialog.open) {
@@ -1214,7 +1251,7 @@ function bindEvents() {
       if (event.key === "Escape") {
         state.capturingShortcut = false;
         refs.captureShortcutBtn.textContent = "录制";
-        setSettingsStatus("已取消录制。", "info");
+        setSettingsStatus("已取消录制", "info");
         return;
       }
       const shortcut = shortcutFromEvent(event);
@@ -1224,33 +1261,30 @@ function bindEvents() {
 
     if (refs.settingsDialog.open) return;
 
+    if (event.key === "Escape" && state.view === "vault" && state.generator.open) {
+      event.preventDefault();
+      closeGenerator();
+      return;
+    }
+
     const modifier = event.ctrlKey || event.metaKey;
     if (modifier && !event.altKey && state.view === "vault") {
       const key = event.key.toLowerCase();
       if (key === "k") {
         event.preventDefault();
         focusSearch();
-        return;
-      }
-      if (key === "n") {
+      } else if (key === "n") {
         event.preventDefault();
-        startNewEntry();
-        return;
-      }
-      if (key === "s") {
+        void startNewEntry();
+      } else if (key === "s") {
         event.preventDefault();
-        saveEntry();
-        return;
-      }
-      if (key === "l") {
+        void saveEntry();
+      } else if (key === "l") {
         event.preventDefault();
-        lockVault();
-        return;
-      }
-      if (event.key === ",") {
+        void lockVault();
+      } else if (event.key === ",") {
         event.preventDefault();
-        openSettings();
-        return;
+        void openSettings();
       }
     }
   });
@@ -1260,27 +1294,29 @@ function bindEvents() {
     try {
       const status = await refreshStatus();
       if (!status.unlocked && state.view === "vault") {
-        await lockToAuth("会话已过期，请重新解锁。");
+        await lockToAuth("会话已过期，请重新解锁");
       }
     } catch {
-      /* ignore transient IPC failures while refocusing */
+      // Ignore transient IPC errors on refocus.
     }
   });
 
-  window.addEventListener("beforeunload", clearSensitiveClipboard);
+  window.addEventListener("beforeunload", () => {
+    void clearSensitiveClipboard({ force: true });
+  });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Boot                                                                       */
-/* -------------------------------------------------------------------------- */
-
 function renderBridgeFailure() {
-  document.body.innerHTML =
-    '<main style="display:grid;place-items:center;height:100vh;padding:24px;' +
-    "font-family:'Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',sans-serif;" +
-    'background:#070a0e;color:#eef3f9;text-align:center">' +
-    "<div><h1 style=\"font-size:18px;margin:0 0 8px\">Vault Nova 需要桌面端环境</h1>" +
-    '<p style="margin:0;color:#6d7b8e;font-size:13px">未检测到本地核心，请从 Vault Nova 桌面客户端启动。</p></div></main>';
+  const main = document.createElement("main");
+  main.className = "bridge-error";
+  const box = document.createElement("div");
+  const title = document.createElement("h1");
+  title.textContent = "Vault Nova 需要桌面端环境";
+  const desc = document.createElement("p");
+  desc.textContent = "请通过 Vault Nova 桌面客户端启动。";
+  box.append(title, desc);
+  main.append(box);
+  document.body.replaceChildren(main);
 }
 
 function startPolling() {
@@ -1288,9 +1324,9 @@ function startPolling() {
     if (state.view !== "vault") return;
     try {
       const status = await refreshStatus();
-      if (!status.unlocked) await lockToAuth("会话已过期，请重新解锁。");
+      if (!status.unlocked) await lockToAuth("会话已过期，请重新解锁");
     } catch {
-      /* the next tick retries */
+      // Retry on the next interval.
     }
   }, STATUS_POLL_MS);
 
@@ -1298,7 +1334,7 @@ function startPolling() {
     if (state.view !== "vault" || !state.sessionEndsAt) return;
     renderSession();
     if (Date.now() >= state.sessionEndsAt) {
-      lockToAuth("会话已过期，请重新解锁。");
+      void lockToAuth("会话已过期，请重新解锁");
     }
   }, 1000);
 }
@@ -1310,11 +1346,16 @@ async function init() {
   paintStrength(refs.entryStrength, passwordStrength(""));
   paintStrength(refs.genStrength, passwordStrength(""));
 
+  void onVaultLocked((reason) => {
+    if (state.view !== "vault") return;
+    const message = reason === "grace" ? "隐藏宽限已超时，请重新解锁" : "";
+    void lockToAuth(message);
+  });
+
   try {
     const status = await refreshStatus();
     if (status.unlocked) {
       await enterVault({ announce: false });
-      toast("会话仍然有效，已直接进入", "info");
     } else {
       showLockedView();
     }

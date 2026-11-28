@@ -1,34 +1,22 @@
-/* ==========================================================================
-   Vault Nova — base layer
-   Design tokens, reset, and reusable primitives shared by every screen.
-   ========================================================================== */
-
 :root {
   color-scheme: dark;
 
-  /* Typography */
   --font-ui: "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
     system-ui, -apple-system, sans-serif;
   --font-display: "Segoe UI Variable Display", "Inter", "Segoe UI", "Microsoft YaHei UI",
     system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, monospace;
 
-  /* Surfaces */
   --bg-0: #070a0e;
-  --bg-1: #0b1118;
-  --surface-1: rgba(255, 255, 255, 0.035);
   --surface-2: rgba(255, 255, 255, 0.055);
-  --surface-3: rgba(255, 255, 255, 0.085);
   --field-bg: rgba(255, 255, 255, 0.032);
   --stroke: rgba(255, 255, 255, 0.075);
   --stroke-strong: rgba(255, 255, 255, 0.14);
 
-  /* Text */
   --text-1: #eef3f9;
   --text-2: #a7b4c5;
   --text-3: #6d7b8e;
 
-  /* Accents */
   --accent: #5eead4;
   --accent-bright: #8bf6e6;
   --accent-deep: #2fd0b2;
@@ -37,9 +25,7 @@
   --danger: #ff6b81;
   --danger-soft: rgba(255, 107, 129, 0.13);
   --warn: #ffc861;
-  --ok: #5eead4;
 
-  /* Shape & motion */
   --r-xs: 6px;
   --r-sm: 8px;
   --r-md: 12px;
@@ -101,11 +87,23 @@ button {
   color: inherit;
 }
 
-a {
-  color: var(--accent);
+.bridge-error {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+  padding: 24px;
+  text-align: center;
 }
 
-/* Scrollbars ------------------------------------------------------------- */
+.bridge-error h1 {
+  font-size: 18px;
+  margin-bottom: 8px;
+}
+
+.bridge-error p {
+  color: var(--text-3);
+  font-size: 13px;
+}
 
 * {
   scrollbar-width: thin;
@@ -133,14 +131,10 @@ a {
   background-clip: padding-box;
 }
 
-/* Focus ------------------------------------------------------------------ */
-
 :focus-visible {
   outline: 2px solid rgba(94, 234, 212, 0.65);
   outline-offset: 2px;
 }
-
-/* Icon system ------------------------------------------------------------ */
 
 .sprite {
   position: absolute;
@@ -160,8 +154,6 @@ a {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-
-/* Buttons ---------------------------------------------------------------- */
 
 .btn {
   display: inline-flex;
@@ -273,8 +265,6 @@ a {
   cursor: default;
 }
 
-/* Fields ----------------------------------------------------------------- */
-
 .field {
   display: grid;
   gap: 7px;
@@ -296,8 +286,7 @@ a {
 }
 
 input,
-textarea,
-select {
+textarea {
   width: 100%;
   min-width: 0;
   height: 38px;
@@ -319,9 +308,7 @@ textarea {
   resize: vertical;
 }
 
-/* WebView2 draws its own reveal/clear glyph inside password fields; ours is the
-   only one we want. Scoped to password inputs so number fields keep their value
-   text and spinner (both live in the textfield decoration container). */
+/* Hide WebView2's built-in reveal/clear icons so only our custom controls render. */
 input[type="password"]::-ms-reveal,
 input[type="password"]::-ms-clear {
   display: none;
@@ -346,7 +333,8 @@ textarea:focus {
 }
 
 input.is-invalid,
-textarea.is-invalid {
+textarea.is-invalid,
+.input-group:has(.is-invalid) {
   border-color: rgba(255, 107, 129, 0.6);
   box-shadow: 0 0 0 3px rgba(255, 107, 129, 0.12);
 }
@@ -355,8 +343,6 @@ textarea.is-invalid {
   font-family: var(--font-mono);
   letter-spacing: 0.045em;
 }
-
-/* Input group (field + inline actions) ----------------------------------- */
 
 .input-group {
   display: flex;
@@ -389,17 +375,14 @@ textarea.is-invalid {
 }
 
 .input-group > input:hover,
-.input-group > input:focus {
+.input-group > input:focus,
+.input-group > input.is-invalid {
   border: 0;
   background: transparent;
   box-shadow: none;
 }
 
-.input-group > input.is-invalid {
-  box-shadow: none;
-}
-
-/* Keep Chromium autofill from repainting the dark fields. */
+/* Keep Chromium autofill from overriding dark input backgrounds. */
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus,
@@ -417,8 +400,6 @@ input:-webkit-autofill:active {
   border-radius: var(--r-xs);
 }
 
-/* Number input inside settings */
-
 input[type="number"] {
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -428,8 +409,6 @@ input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button {
   opacity: 0.35;
 }
-
-/* Switch ----------------------------------------------------------------- */
 
 .switch {
   position: relative;
@@ -482,8 +461,6 @@ input[type="number"]::-webkit-inner-spin-button {
   box-shadow: var(--ring);
 }
 
-/* Segmented control ------------------------------------------------------ */
-
 .segmented {
   display: inline-flex;
   gap: 2px;
@@ -513,8 +490,6 @@ input[type="number"]::-webkit-inner-spin-button {
   border-color: rgba(94, 234, 212, 0.28);
   color: var(--accent-bright);
 }
-
-/* Range ------------------------------------------------------------------ */
 
 input[type="range"] {
   -webkit-appearance: none;
@@ -558,8 +533,6 @@ input[type="range"]:focus-visible {
 input[type="range"]:focus-visible::-webkit-slider-thumb {
   box-shadow: 0 0 0 4px rgba(94, 234, 212, 0.2), 0 2px 8px rgba(0, 0, 0, 0.55);
 }
-
-/* Chips, badges, keys ---------------------------------------------------- */
 
 .chip {
   display: inline-flex;
@@ -633,8 +606,6 @@ kbd {
   line-height: 1;
 }
 
-/* Avatars ---------------------------------------------------------------- */
-
 .avatar {
   --avatar-hue: 168;
   display: grid;
@@ -659,8 +630,6 @@ kbd {
   border-radius: 12px;
   font-size: 15px;
 }
-
-/* Strength --------------------------------------------------------------- */
 
 .strength {
   display: grid;
@@ -744,8 +713,6 @@ kbd {
   box-shadow: 0 0 8px rgba(94, 234, 212, 0.7);
 }
 
-/* Messages --------------------------------------------------------------- */
-
 .form-error {
   margin: 0;
   font-size: 12.5px;
@@ -756,8 +723,6 @@ kbd {
 .form-error.is-info {
   color: var(--text-2);
 }
-
-/* Dialogs ---------------------------------------------------------------- */
 
 .dialog {
   border: 0;
@@ -842,8 +807,6 @@ kbd {
   color: var(--text-2);
 }
 
-/* Toasts ----------------------------------------------------------------- */
-
 .toasts {
   position: fixed;
   left: 50%;
@@ -890,8 +853,6 @@ kbd {
 .toast.is-out {
   animation: toast-out 0.16s ease forwards;
 }
-
-/* Motion ----------------------------------------------------------------- */
 
 @keyframes pop {
   from {
